@@ -131,8 +131,18 @@ new = {"type": "object", "properties": {"id": {"type": "string"}}}
 
 print(fingerprint(old) == fingerprint(new))
 for change in diff(old, new):
-    print(change.severity, change.path, change.keyword, change.reason)
+    print(change.severity, change.path, change.keyword, change.reason, change.old, change.new)
 ```
+
+Each change carries what was there before and after:
+
+| Change to           | `old` and `new`                                             |
+| ------------------- | ----------------------------------------------------------- |
+| A keyword           | Its two values                                              |
+| A whole path        | The path's row from `flatten`: its keywords and a `required` flag |
+| A whole combinator  | Its branches, as `path -> row`                              |
+
+The side with nothing is `andvari.MISSING`, because `None` is a value a schema can hold. The command line output does not show these values.
 
 ## Setup and tests
 

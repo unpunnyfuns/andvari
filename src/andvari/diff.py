@@ -52,12 +52,20 @@ class Change(NamedTuple):
 
     `keyword` is None when a whole field was added or removed, and the name of
     the keyword when a field exists in both and one of its keywords differs.
+
+    `old` and `new` hold what was there before and after, so that whoever acts
+    on a change does not have to look it up again. For a keyword they are its
+    two values. For a whole field they are its row from `flatten`. For a
+    combinator they are its branches, as a table of `path -> row`. The side
+    that has nothing is `MISSING`.
     """
 
     path: str
     keyword: str | None
     severity: str
     reason: str
+    old: object = MISSING
+    new: object = MISSING
 
 
 def canonical(value: object) -> str:
@@ -306,11 +314,26 @@ def branched(table: dict) -> set:
     return {(parent(path), row["branch of"]) for path, row in table.items() if "branch of" in row}
 
 
-def branch_change(path: str, keyword: str, other: dict, added: bool) -> Change | None:
+def branches(table: dict, node: str, keyword: str) -> dict:
+    """Return the rows of the branches that `keyword` has on `node`, by path."""
+    return {
+        path: row
+        for path, row in table.items()
+        if row.get("branch of") == keyword and parent(path) == node
+    }
+
+
+def sides(value: object, added: bool) -> tuple[object, object]:
+    """Return `(old, new)` for something that exists in one version only."""
+    return (MISSING, value) if added else (value, MISSING)
+
+
+def branch_change(path: str, keyword: str, own: dict, other: dict, added: bool) -> Change | None:
     """Label a branch of the combinator `keyword` that exists in one version only.
 
-    `other` is the table of the version without the branch. Returns None when
-    the keyword comparison on the row reports the difference instead.
+    `own` is the table of the version that has the branch and `other` the
+    table of the version without it. Returns None when the keyword comparison
+    on the row reports the difference instead.
     """
     node = parent(path)
     verb = "added" if added else "removed"
@@ -321,7 +344,7 @@ def branch_change(path: str, keyword: str, other: dict, added: bool) -> Change |
         # alternative is a warning for the same reason a new `enum` value is.
         narrows = added == (keyword == "allOf")
         severity = "breaking" if narrows else "warning" if added else "compatible"
-        return Change(path, None, severity, f"branch {verb}")
+        return Change(path, None, severity, f"branch {verb}", *sides(own[path], added))
     if keyword in other[node]:
         # The other version has the keyword as a whole value, such as an empty
         # list, and the keyword comparison on the row reports the difference.
@@ -329,7 +352,9 @@ def branch_change(path: str, keyword: str, other: dict, added: bool) -> Change |
     # The whole combinator appeared or went. Its branches would all say the
     # same thing, so it is one change on the node. New conditions are
     # breaking whatever the combinator, and dropping them accepts more.
-    return Change(node, keyword, "breaking" if added else "compatible", f"{keyword} {verb}")
+    severity = "breaking" if added else "compatible"
+    present = branches(own, node, keyword)
+    return Change(node, keyword, severity, f"{keyword} {verb}", *sides(present, added))
 
 
 def diff(old: dict, new: dict) -> list[Change]:
@@ -338,9 +363,13 @@ def diff(old: dict, new: dict) -> list[Change]:
     after = flatten(inline_refs(new))
     gone = before.keys() - after.keys()
     fresh = after.keys() - before.keys()
-    # A set, because every branch of an added or removed combinator yields
-    # the same single change.
-    changes = set()
+    # Keyed by path and keyword, because every branch of an added or removed
+    # combinator yields the same single change.
+    changes = {}
+
+    def record(change: Change | None) -> None:
+        if change:
+            changes[change.path, change.keyword] = change
 
     # Removed fields. When a whole object goes, only the object is reported,
     # not every field that was inside it.
@@ -348,25 +377,23 @@ def diff(old: dict, new: dict) -> list[Change]:
         if parent(path) in gone:
             continue
         if keyword := before[path].get("branch of"):
-            if change := branch_change(path, keyword, after, added=False):
-                changes.add(change)
+            record(branch_change(path, keyword, before, after, added=False))
         else:
-            changes.add(Change(path, None, "breaking", "path removed"))
+            record(Change(path, None, "breaking", "path removed", old=before[path]))
 
     # Added fields, with the same rule for whole objects.
     for path in fresh:
         if parent(path) in fresh:
             continue
         if after[path]["required"]:
-            changes.add(Change(path, None, "breaking", "required property added"))
+            record(Change(path, None, "breaking", "required property added", new=after[path]))
         elif keyword := after[path].get("branch of"):
-            if change := branch_change(path, keyword, before, added=True):
-                changes.add(change)
+            record(branch_change(path, keyword, after, before, added=True))
         elif path.endswith("/*"):
             # An array that had no item schema accepted anything in it.
-            changes.add(Change(path, None, "breaking", "items added"))
+            record(Change(path, None, "breaking", "items added", new=after[path]))
         else:
-            changes.add(Change(path, None, "warning", "optional property added"))
+            record(Change(path, None, "warning", "optional property added", new=after[path]))
 
     # Fields present in both: compare every keyword either side has.
     followed = branched(before) | branched(after)
@@ -384,11 +411,17 @@ def diff(old: dict, new: dict) -> list[Change]:
             if (path, key) in followed:
                 # The keyword is missing from one row only because its
                 # branches were followed there. It went from a whole value to
-                # branches or back, which is a change, not an addition.
-                changes.add(Change(path, key, "breaking", f"{key} changed"))
+                # branches or back, which is a change, not an addition. The
+                # side with branches reports those in place of a value.
+                if old_value is MISSING:
+                    old_value = branches(before, path, key)
+                else:
+                    new_value = branches(after, path, key)
+                record(Change(path, key, "breaking", f"{key} changed", old_value, new_value))
             else:
-                changes.add(Change(path, key, *classify(key, old_value, new_value)))
+                severity, reason = classify(key, old_value, new_value)
+                record(Change(path, key, severity, reason, old_value, new_value))
 
     # The loops above run over sets, whose order is not fixed. Sorting makes
     # the output the same on every run.
-    return sorted(changes, key=lambda change: (change.path, change.keyword or ""))
+    return sorted(changes.values(), key=lambda change: (change.path, change.keyword or ""))

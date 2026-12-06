@@ -11,7 +11,7 @@ import hashlib
 
 import pytest
 
-from andvari import SchemaError, diff, fingerprint, flatten, inline_refs
+from andvari import MISSING, SchemaError, diff, fingerprint, flatten, inline_refs
 
 
 def obj(**properties: object) -> dict:
@@ -388,3 +388,35 @@ def test_property_named_like_a_branch_is_a_property() -> None:
     new = {"properties": {"a": {}}}
     assert [change.severity for change in diff(old, new)] == ["breaking"]
     assert [change.reason for change in diff(new, old)] == ["optional property added"]
+
+
+def test_changes_carry_old_and_new_values() -> None:
+    """A change says what was there before and after, not only that it differs.
+
+    Whoever writes a migration needs the two values: a field shortened from
+    200 to 100 characters is handled differently from one shortened to 10.
+    `MISSING` marks the side with nothing, because `None` is a value a schema
+    can really hold.
+    """
+    old = {"properties": {"note": {"maxLength": 200}, "gone": {"type": "string"}}}
+    new = {"properties": {"note": {"maxLength": 100, "const": None}, "id": {"type": "integer"}}}
+    found = {(change.path, change.keyword): (change.old, change.new) for change in diff(old, new)}
+    assert found == {
+        ("/note", "maxLength"): (200, 100),
+        ("/note", "const"): (MISSING, None),
+        ("/gone", None): ({"required": False, "type": "string"}, MISSING),
+        ("/id", None): (MISSING, {"required": False, "type": "integer"}),
+    }
+
+
+def test_combinator_changes_carry_their_branches() -> None:
+    """An added or removed combinator reports its branches as `path -> row`.
+
+    The combinator is one change on the node, so the branches are the only
+    place a reader can see what the new conditions are.
+    """
+    [change] = diff({"type": "object"}, {"type": "object", "allOf": [{"minProperties": 1}]})
+    assert change.old is MISSING
+    assert change.new == {"/allOf:0": {"required": False, "minProperties": 1, "branch of": "allOf"}}
+    [change] = diff({"oneOf": [{"const": "a"}, {"const": "b"}]}, {"oneOf": [{"const": "a"}]})
+    assert (change.path, change.old["const"], change.new) == ("/oneOf:b", "b", MISSING)
