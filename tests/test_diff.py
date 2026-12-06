@@ -233,9 +233,15 @@ DEFS = {"$defs": {"s": {"type": "string"}, "t": {"$ref": "#/$defs/s"}, "a/b": {"
         ({"$ref": "#/$defs/a~1b"}, {"minimum": 1}),
         # Keywords beside the reference that do not clash are merged in.
         ({"$ref": "#/$defs/s", "maxLength": 3}, {"type": "string", "maxLength": 3}),
-        # Keywords that clash are kept side by side. Merging would let one
-        # overwrite the other, and a later change to the overwritten one
-        # would then go unseen.
+        # A keyword that repeats the target's own value overwrites nothing,
+        # so it is merged as well.
+        (
+            {"$ref": "#/$defs/s", "type": "string", "maxLength": 3},
+            {"type": "string", "maxLength": 3},
+        ),
+        # Keywords that clash with a different value are kept side by side.
+        # Merging would let one overwrite the other, and a later change to
+        # the overwritten one would then go unseen.
         (
             {"$ref": "#/$defs/s", "type": "number"},
             {"allOf": [{"type": "string"}, {"type": "number"}]},
@@ -255,6 +261,22 @@ def test_inline_refs(node: dict, expected: dict) -> None:
     assert inline_refs(schema) == obj(a=expected)
     # The caller's schema must come back untouched: it is fingerprinted later.
     assert schema == before
+
+
+def test_reference_repeating_its_target() -> None:
+    """Repeating a keyword the target already has, with the same value, is no change.
+
+    Schemas often restate the type next to a reference. Reporting that as a
+    new `allOf` would fail a build over nothing. A different value is still
+    a real condition beside the target and is reported.
+    """
+    defs = {"$defs": {"s": {"type": "string"}}}
+    old = {**obj(a={"$ref": "#/$defs/s"}), **defs}
+    assert found(old, {**obj(a={"$ref": "#/$defs/s", "type": "string"}), **defs}) == []
+    assert found(old, {**obj(a={"$ref": "#/$defs/s", "type": "number"}), **defs}) == [
+        ("/a", "allOf", "breaking"),
+        ("/a", "type", "compatible"),
+    ]
 
 
 def test_cycle_terminates() -> None:

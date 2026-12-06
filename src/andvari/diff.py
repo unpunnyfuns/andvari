@@ -6,8 +6,9 @@ The comparison works on what the schemas say, not on which data they accept:
    change inside a shared definition shows up at each place that uses it.
 2. `flatten` turns the schema into a flat table: one row per field, keyed by a
    path such as `/address/street`, holding the keywords set on that field.
-3. `diff` compares the two tables row by row and keyword by keyword, and
-   `classify` labels each difference with a severity.
+3. `compare` goes through the two tables row by row and keyword by keyword,
+   and `classify` labels each difference with a severity. `diff` runs all
+   three steps on two schemas.
 
 Only `properties`, `items` and the branches of `oneOf`, `anyOf` and `allOf`
 are followed into. Everything else on a field (`not`, `if`, `pattern`, ...) is
@@ -97,8 +98,8 @@ def resolve(root: object, ref: str) -> object:
 
     node = root
     for raw in ref[2:].split("/"):
-        # JSON Pointer escapes: `~1` is a slash and `~0` is a tilde inside a name.
-        token = raw.replace("~1", "/").replace("~0", "~")
+        # A reference is a JSON Pointer, which escapes names the same way paths do.
+        token = unescape(raw)
         if not isinstance(node, dict) or token not in node:
             raise SchemaError(f"unresolvable $ref: {ref}")
         node = node[token]
@@ -133,13 +134,16 @@ def expand(node: object, root: object, active: frozenset[str]) -> object:
         return target
 
     # Keywords written next to the `$ref` apply in addition to the target.
-    # If they do not overlap with the target they can simply be merged in.
-    if isinstance(target, dict) and target.keys().isdisjoint(siblings):
-        return {**target, **siblings}
+    # They can simply be merged in when every keyword the two share has the
+    # same value on both sides, because then neither overwrites anything.
+    if isinstance(target, dict):
+        shared = target.keys() & siblings.keys()
+        if all(canonical(target[key]) == canonical(siblings[key]) for key in shared):
+            return {**target, **siblings}
 
-    # If they do overlap, merging would let one side overwrite the other and
-    # hide a change to the overwritten one. Keeping both under `allOf` says
-    # the same thing and loses nothing.
+    # If a shared keyword differs, merging would let one side overwrite the
+    # other and hide a change to the overwritten one. Keeping both under
+    # `allOf` says the same thing and loses nothing.
     return {"allOf": [target, siblings]}
 
 
@@ -159,6 +163,15 @@ def inline_refs(schema: dict) -> dict:
 def escape(name: str) -> str:
     """Escape `~` and `/` in a path segment so the path stays unambiguous."""
     return name.replace("~", "~0").replace("/", "~1")
+
+
+def unescape(segment: str) -> str:
+    """Undo `escape`: `~1` is a slash and `~0` is a tilde inside a name.
+
+    The order matters. Replacing `~0` first would turn the name `~1`, escaped
+    as `~01`, into a slash.
+    """
+    return segment.replace("~1", "/").replace("~0", "~")
 
 
 def branch_labels(branches: list) -> list[str]:
@@ -304,6 +317,26 @@ def classify(key: str, old: object, new: object) -> tuple[str, str]:
     return "breaking", f"{key} changed"
 
 
+def one_line(text: str) -> str:
+    """Return `text` with line breaks and other unprintable characters escaped.
+
+    Property names and keywords come from the schema, which someone else
+    writes. A line break inside one would otherwise start a new line wherever
+    the text is printed: a second, made-up result in a CI log, or a line of
+    code after a comment in a generated file.
+    """
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
+
+
+def describe(change: Change) -> str:
+    """Return the one line that stands for a change: severity, path, keyword, reason."""
+    line = f"{change.severity}  {change.path}  {change.keyword or '-'}  {change.reason}"
+    return one_line(line)
+
+
 def parent(path: str) -> str:
     """Return the path one level up: `/a/b` gives `/a`, and `/a` gives `/`."""
     return path.rsplit("/", 1)[0] or "/"
@@ -359,8 +392,15 @@ def branch_change(path: str, keyword: str, own: dict, other: dict, added: bool) 
 
 def diff(old: dict, new: dict) -> list[Change]:
     """List every difference between two schemas, sorted by path then keyword."""
-    before = flatten(inline_refs(old))
-    after = flatten(inline_refs(new))
+    return compare(flatten(inline_refs(old)), flatten(inline_refs(new)))
+
+
+def compare(before: dict, after: dict) -> list[Change]:
+    """List every difference between two tables from `flatten`, sorted like `diff`.
+
+    Taking tables rather than schemas lets a caller compare any part it has
+    flattened itself, such as one definition on its own.
+    """
     gone = before.keys() - after.keys()
     fresh = after.keys() - before.keys()
     # Keyed by path and keyword, because every branch of an added or removed

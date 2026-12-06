@@ -108,3 +108,57 @@ def test_models_not_json_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture) 
     out, err = capsys.readouterr()
     assert out == ""
     assert err.startswith("error: ")
+
+
+def test_migration_writes_file(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """`andvari migration` writes the scaffold and prints one line of counts.
+
+    The count line tells a person at a glance how much is left to decide.
+    """
+    old, new, out = tmp_path / "old.json", tmp_path / "new.json", tmp_path / "m.py"
+    old.write_text('{"properties": {"a": {}, "b": {"maxLength": 2}}}')
+    new.write_text('{"properties": {"b": {"maxLength": 1}}}')
+    assert main(["migration", str(old), str(new), str(out)]) == 0
+    assert capsys.readouterr().out == "2 steps: 1 drop, 0 fill, 0 recursive, 1 todo\n"
+    assert "drop('/a')" in out.read_text(encoding="utf-8")
+
+
+def test_migration_refuses_to_overwrite(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """An existing output file is an error and is left exactly as it was.
+
+    The file is edited by hand after it is generated. Writing over it would
+    throw away every decision made in it.
+    """
+    schema, out = tmp_path / "s.json", tmp_path / "m.py"
+    schema.write_text("{}")
+    out.write_text("edited by hand")
+    assert main(["migration", str(schema), str(schema), str(out)]) == 2
+    out_text, err = capsys.readouterr()
+    assert (out_text, out.read_text()) == ("", "edited by hand")
+    assert err.startswith("error: ")
+
+
+def test_migration_bad_input_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """Bad input is reported like every other failure, and no file is written."""
+    schema, out = tmp_path / "s.json", tmp_path / "m.py"
+    schema.write_text("{not json")
+    assert main(["migration", str(schema), str(schema), str(out)]) == 2
+    assert capsys.readouterr().out == ""
+    assert not out.exists()
+
+
+def test_a_line_break_in_a_property_name_stays_on_one_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """One change is one line of output, whatever the schema calls its properties.
+
+    A name containing a line break could otherwise print a line of its own
+    choosing into a CI log, such as a second, reassuring result.
+    """
+    new = {"properties": {"x\nunchanged": {"type": "string"}}}
+    code, out, _ = run(tmp_path, capsys, {"properties": {}}, new)
+    assert code == 1
+    assert out.splitlines()[2:] == [
+        "warning  /x\\nunchanged  -  optional property added",
+        "1 changes: 0 breaking, 1 warning, 0 compatible, 0 annotation",
+    ]

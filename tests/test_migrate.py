@@ -1,0 +1,668 @@
+"""Tests for migrations.
+
+The helpers run inside other people's applications against stored data, so
+they are tested for what they do to awkward documents: incomplete ones,
+shared values, values that would be overwritten. The scaffold is tested as
+text, because the text is what a person edits and commits.
+"""
+
+import subprocess
+import sys
+
+import pytest
+
+from andvari import fingerprint
+from andvari.migrate import apply, convert, drop, fill, plan, recursive, rename, scaffold, todo
+
+
+def obj(**properties: object) -> dict:
+    """Build an object schema with the given properties, to keep cases short."""
+    return {"type": "object", "properties": properties}
+
+
+def calls(old: dict, new: dict) -> list[str]:
+    """Return the code lines of the steps in the scaffold, without the comments."""
+    text = scaffold(old, new)
+    body = text[text.index("STEPS = [") : text.index("\n]")]
+    return [line.strip() for line in body.splitlines()[1:] if not line.strip().startswith("#")]
+
+
+def load(text: str) -> dict:
+    """Execute a generated file and return what it defines."""
+    namespace: dict = {}
+    exec(text, namespace)
+    return namespace
+
+
+@pytest.mark.parametrize(
+    ("step", "before", "after"),
+    [
+        # Each helper on a top-level key, a nested key, and through a list.
+        (drop("/a"), {"a": 1, "b": 2}, {"b": 2}),
+        (drop("/a/b"), {"a": {"b": 1, "c": 2}}, {"a": {"c": 2}}),
+        (drop("/a/*/b"), {"a": [{"b": 1}, {"b": 2, "c": 3}]}, {"a": [{}, {"c": 3}]}),
+        (fill("/a", 0), {}, {"a": 0}),
+        (fill("/a/b", 0), {"a": {}}, {"a": {"b": 0}}),
+        (fill("/a/*/b", 0), {"a": [{}, {"b": 1}]}, {"a": [{"b": 0}, {"b": 1}]}),
+        (rename("/a", "z"), {"a": 1}, {"z": 1}),
+        (rename("/a/b", "z"), {"a": {"b": 1}}, {"a": {"z": 1}}),
+        (rename("/a/*/b", "z"), {"a": [{"b": 1}, {}]}, {"a": [{"z": 1}, {}]}),
+        (convert("/a", str), {"a": 1}, {"a": "1"}),
+        (convert("/a/b", str), {"a": {"b": 1}}, {"a": {"b": "1"}}),
+        (convert("/a/*", str), {"a": [1, 2]}, {"a": ["1", "2"]}),
+        (convert("/a/*/b", str), {"a": [{"b": 1}, {}]}, {"a": [{"b": "1"}, {}]}),
+        # On an object, `*` is an ordinary key, not every value.
+        (drop("/*/a"), {"*": {"a": 1}, "b": {"a": 1}}, {"*": {}, "b": {"a": 1}}),
+    ],
+)
+def test_helpers(step: object, before: dict, after: dict) -> None:
+    """Each helper changes exactly the value its path names, wherever it occurs.
+
+    The paths are the diff's own, so the `*` cases matter most: a field
+    inside an array element has to be reached in every element.
+    """
+    assert apply([step], before) == after
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        drop("/a/b"),
+        fill("/a/b", 0),
+        rename("/a/b", "z"),
+        convert("/a/b", str),
+        convert("/a/*/b", str),
+    ],
+)
+@pytest.mark.parametrize("document", [{}, {"a": None}, {"a": "text"}, {"a": [1]}, []])
+def test_helpers_skip_data_without_the_path(step: object, document: object) -> None:
+    """Where the data lacks the path or has another shape, nothing happens.
+
+    Stored documents written under older rules are often incomplete. A
+    migration that crashed on the first one missing an optional field could
+    not be run at all.
+    """
+    assert apply([step], document) == document
+
+
+def test_fill_never_overwrites() -> None:
+    """A value already there is kept, even null.
+
+    The data may hold a deliberate value that the new default would destroy.
+    """
+    assert apply([fill("/a", 0)], {"a": None}) == {"a": None}
+
+
+def test_rename_refuses_to_overwrite() -> None:
+    """Renaming onto a key that is set raises, naming the path.
+
+    Keeping either value would silently lose the other one.
+    """
+    with pytest.raises(ValueError, match="/a"):
+        apply([rename("/a", "b")], {"a": 1, "b": 2})
+
+
+def test_apply_copies() -> None:
+    """The input document is never changed, and filled values are not shared.
+
+    A caller may keep the original to compare or to retry. And if two
+    documents got one shared default object, editing one would edit both.
+    """
+    document = {"a": 1, "items": [{}, {}]}
+    migrated = apply([drop("/a"), fill("/items/*/tags", [])], document)
+    assert document == {"a": 1, "items": [{}, {}]}
+    first, second = migrated["items"]
+    first["tags"].append("x")
+    assert second["tags"] == []
+
+
+def test_todo_raises_naming_the_path() -> None:
+    """An unmade decision stops the migration instead of passing data through.
+
+    Running a migration with a `todo` left in it would store documents that
+    were never moved to the new schema.
+    """
+    with pytest.raises(NotImplementedError, match="^/note: maxLength changed$"):
+        apply([todo("/note", "maxLength changed")], {"note": "x"})
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        lambda: drop("/"),
+        lambda: fill("/", {}),
+        lambda: rename("/", "a"),
+        lambda: convert("/", str),
+        lambda: drop("/a/*"),
+        lambda: fill("/a/*", 0),
+        lambda: rename("/a/*", "b"),
+        lambda: drop("a"),
+        lambda: recursive("a", []),
+        lambda: recursive("/", ["/"]),
+    ],
+)
+def test_invalid_targets_raise_when_created(create: object) -> None:
+    """A path that cannot be a target fails when the step is made.
+
+    Steps are made when the migration file is imported. Failing there means
+    a wrong path is found before any document has been touched.
+    """
+    with pytest.raises(ValueError):
+        create()
+
+
+def test_escaped_names_reach_the_data() -> None:
+    """A property name with `/` or `~` in it is found by the escaped diff path.
+
+    The diff writes the name `a/b~c` as `/a~1b~0c`. If the helpers did not
+    undo that, the step would look for the wrong key and quietly do nothing.
+    """
+    old, new = obj(**{"a/b~c": {}, "~1": {}}), obj()
+    assert calls(old, new) == ["drop('/a~1b~0c'),", "drop('/~01'),"]
+    migrate = load(scaffold(old, new))["migrate"]
+    assert migrate({"a/b~c": 1, "~1": 2, "/": 3}) == {"/": 3}
+
+
+OLD = {"type": "object", "properties": {"gone": {"type": "string"}, "note": {"maxLength": 200}}}
+NEW = {
+    "type": "object",
+    "title": "T",
+    "required": ["owner"],
+    "properties": {"note": {"maxLength": 100}, "owner": {"default": {"name": "x", "id": 0}}},
+}
+
+
+# A tree: each node has a name, a field that is going away, and child nodes
+# of the same kind, through a reference to the whole schema.
+TREE = obj(name={"type": "string"}, legacy={"type": "string"})
+TREE["properties"]["children"] = {"type": "array", "items": {"$ref": "#"}}
+TREE_NEW = {**TREE, "properties": {k: v for k, v in TREE["properties"].items() if k != "legacy"}}
+
+
+def test_scaffold_text() -> None:
+    """The whole generated file, compared exactly.
+
+    The file is the product: a person reads it, edits it and commits it. The
+    case has one step of each kind, a default whose keys come out sorted, and
+    a title change that gets no step.
+    """
+    expected = f'''\
+# generated by andvari from two versions of a JSON Schema
+#
+# Replace each todo() with drop, fill, rename, convert or recursive, then commit it.
+# A todo() raises when the migration runs.
+
+from andvari.migrate import apply, drop, fill, todo
+
+OLD = '{fingerprint(OLD)}'
+NEW = '{fingerprint(NEW)}'
+
+STEPS = [
+    # breaking  /gone  -  path removed
+    # old {{"required":false,"type":"string"}}
+    drop('/gone'),
+    # breaking  /note  maxLength  maxLength changed
+    # old 200
+    # new 100
+    todo('/note', 'maxLength changed'),
+    # breaking  /owner  -  required property added
+    # new {{"default":{{"id":0,"name":"x"}},"required":true}}
+    fill('/owner', {{'id': 0, 'name': 'x'}}),
+]
+
+
+def migrate(document: dict) -> dict:
+    """Return a copy of `document` moved from schema OLD to schema NEW."""
+    return apply(STEPS, document)
+'''
+    assert scaffold(OLD, NEW) == expected
+
+
+def reordered(value: object) -> object:
+    """Return `value` with the keys of every object in reverse order."""
+    if isinstance(value, dict):
+        return {key: reordered(value[key]) for key in reversed(value)}
+    if isinstance(value, list):
+        return [reordered(item) for item in value]
+    return value
+
+
+def test_scaffold_ignores_key_order() -> None:
+    """Reordered input gives the same file, byte for byte.
+
+    A third party re-saving its schema with keys in another order has changed
+    nothing, and a regenerated file must not show a difference in review.
+    """
+    assert scaffold(reordered(OLD), reordered(NEW)) == scaffold(OLD, NEW)
+
+
+def test_scaffold_identity() -> None:
+    """Two equal schemas give an empty migration that runs.
+
+    An identity migration is valid, and the file must still lint without
+    unused imports.
+    """
+    text = scaffold(OLD, OLD)
+    assert "STEPS = []\n" in text
+    assert "from andvari.migrate import apply\n" in text
+    assert load(text)["migrate"]({"a": 1}) == {"a": 1}
+
+
+def test_generated_file_runs() -> None:
+    """The generated text is Python that does the migration it describes.
+
+    Without a `todo` it moves a sample document. With one it refuses, so an
+    unfinished migration cannot run by accident.
+    """
+    old = obj(gone={}, owner={})
+    new = {**obj(owner={"default": "nobody"}), "required": ["owner"]}
+    migrate = load(scaffold(old, new))["migrate"]
+    assert migrate({"gone": 1}) == {"owner": "nobody"}
+    assert migrate({"gone": 1, "owner": "a"}) == {"owner": "a"}
+    with pytest.raises(NotImplementedError):
+        load(scaffold(OLD, NEW))["migrate"]({})
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(OLD, NEW), (obj(**{"a/b": {}}), NEW), (obj(x={"items": {}}), NEW), (TREE, TREE_NEW)],
+)
+def test_generated_file_passes_lint(old: dict, new: dict) -> None:
+    """The file passes this repository's lint rules, apart from line length.
+
+    People commit it into their own code. Comments hold canonical values that
+    can be any length, so only line length is exempt.
+    """
+    done = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--ignore", "E501", "--stdin-filename", "m.py"],
+        input=scaffold(old, new),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        # A required property gets its default where the schema gives one,
+        # whether the property is new or only became required.
+        (obj(), {**obj(a={"default": 1}), "required": ["a"]}, ["fill('/a', 1),"]),
+        (obj(a={"default": 1}), {**obj(a={"default": 1}), "required": ["a"]}, ["fill('/a', 1),"]),
+        (obj(), {**obj(a={}), "required": ["a"]}, ["todo('/a', 'required property added'),"]),
+        # Data does not say which branch it matched, so inside a branch even
+        # a removed property or a required one with a default is a todo.
+        (
+            obj(p={"oneOf": [obj(a={}, b={})]}),
+            obj(p={"oneOf": [obj(a={})]}),
+            ["todo('/p/oneOf:0/b', 'path removed'),"],
+        ),
+        (
+            {"allOf": [obj()]},
+            {"allOf": [{**obj(a={"default": 1}), "required": ["a"]}]},
+            ["todo('/allOf:0/a', 'required property added'),"],
+        ),
+        # `*` is every element, not one value to drop.
+        (obj(x={"items": {}}), obj(x={}), ["todo('/x/*', 'path removed'),"]),
+        # The root cannot be replaced by a step.
+        ({"type": "string"}, {"type": "integer"}, ["todo('/', 'type changed'),"]),
+        # A property merely named like a branch is a property.
+        (obj(**{"oneOf:x": {}}), obj(), ["drop('/oneOf:x'),"]),
+        # An object that became a list of such objects: its removed field is
+        # not at `/a/b` any more, so dropping it there would do nothing.
+        (
+            obj(a=obj(b={})),
+            obj(a={"type": "array", "items": obj()}),
+            [
+                "todo('/a', 'type changed'),",
+                "todo('/a/*', 'items added'),",
+                "todo('/a/b', 'path removed'),",
+            ],
+        ),
+    ],
+)
+def test_change_to_step(old: dict, new: dict, expected: list) -> None:
+    """Each breaking change becomes the step that is safe for it.
+
+    Only what is certain is done mechanically. Anything the path cannot
+    address in data is left to a person.
+    """
+    assert calls(old, new) == expected
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ({}, {"title": "A"}),
+        ({"type": "integer"}, {"type": "number"}),
+        ({"enum": [1]}, {"enum": [1, 2]}),
+        (obj(), obj(a={})),
+    ],
+)
+def test_no_step_for_harmless_changes(old: dict, new: dict) -> None:
+    """Annotation, compatible and warning changes get no step.
+
+    Data that was valid under the old schema is still valid, so there is
+    nothing to move. A step here would only be noise to delete by hand.
+    """
+    assert "STEPS = []\n" in scaffold(old, new)
+
+
+def test_a_line_break_in_a_property_name_cannot_add_code() -> None:
+    """The schema is written by someone else, and its names end up in a file that gets run.
+
+    A property name with a line break in it would end the comment it is
+    quoted in, and whatever follows would be read as code. The generated file
+    must hold the name on one line, and running it must do nothing but define
+    the migration.
+    """
+    name = "x\nraise SystemExit('injected')\n#"
+    text = scaffold({"properties": {name: {"type": "string"}}}, {"properties": {}})
+    assert "\nraise" not in text
+    scope: dict = {}
+    exec(text, scope)
+    assert scope["migrate"]({name: "v", "kept": 1}) == {"kept": 1}
+
+
+@pytest.mark.parametrize(
+    ("step", "before", "after"),
+    [
+        # Four levels, reached through a list at one level and through a
+        # plain property at the next.
+        (
+            recursive("/", ["/children/*", "/next"], drop("/x")),
+            {"x": 1, "k": 1, "children": [{"x": 2, "next": {"x": 3, "children": [{"x": 4}]}}]},
+            {"k": 1, "children": [{"next": {"children": [{}]}}]},
+        ),
+        # Two loops out of every node, as in a binary tree.
+        (
+            recursive("/", ["/left", "/right"], fill("/n", 0)),
+            {"left": {"left": {}, "right": {"n": 5}}, "right": {}},
+            {"n": 0, "left": {"n": 0, "left": {"n": 0}, "right": {"n": 5}}, "right": {"n": 0}},
+        ),
+        # Starting below the document, through a list, with several steps
+        # per node. The top of the document is not a node and is left alone.
+        (
+            recursive("/tree/*", ["/kids/*"], rename("/a", "b"), drop("/c")),
+            {"a": 1, "c": 1, "tree": [{"a": 1, "c": 2, "kids": [{"a": 2, "kids": "none"}]}]},
+            {"a": 1, "c": 1, "tree": [{"b": 1, "kids": [{"b": 2, "kids": "none"}]}]},
+        ),
+    ],
+)
+def test_recursive(step: object, before: dict, after: dict) -> None:
+    """The steps reach every level, by every loop, and nothing outside the nodes.
+
+    A tree is stored as nested nodes of one kind. A step that only reached the
+    top node would leave every nested one on the old schema without a word.
+    Data in an unexpected shape on the way ends that branch quietly, like it
+    does for every other step.
+    """
+    assert apply([step], before) == after
+
+
+def test_recursive_is_not_limited_by_depth() -> None:
+    """A document nested far deeper than Python's recursion limit is migrated.
+
+    Real trees can be deep, and a migration that crashed on the deepest
+    stored document would stop the whole run. `apply` is not used here,
+    because its copy of the document is itself limited by depth.
+    """
+    depth = 5000
+    document: dict = {"x": 0}
+    node = document
+    for level in range(1, depth):
+        node["next"] = {"x": level}
+        node = node["next"]
+    recursive("/", ["/next"], drop("/x"))(document)
+    node, seen = document, 0
+    while node is not None:
+        assert "x" not in node
+        node, seen = node.get("next"), seen + 1
+    assert seen == depth
+
+
+def test_tree_scaffold() -> None:
+    """A field removed from a tree node is dropped from every node, not only the top.
+
+    The first-level step covers the top node. The recursive step carries the
+    same step to the children, their children and so on. The file is
+    compared exactly, then run on a three-level tree.
+    """
+    expected = f'''\
+# generated by andvari from two versions of a JSON Schema
+#
+# Replace each todo() with drop, fill, rename, convert or recursive, then commit it.
+# A todo() raises when the migration runs.
+
+from andvari.migrate import apply, drop, recursive
+
+OLD = '{fingerprint(TREE)}'
+NEW = '{fingerprint(TREE_NEW)}'
+
+STEPS = [
+    # breaking  /legacy  -  path removed
+    # old {{"required":false,"type":"string"}}
+    drop('/legacy'),
+    # recursive  /children/*  repeats at every level
+    recursive(
+        '/children/*',
+        ['/children/*'],
+        # breaking  /legacy  -  path removed
+        # old {{"required":false,"type":"string"}}
+        drop('/legacy'),
+    ),
+]
+
+
+def migrate(document: dict) -> dict:
+    """Return a copy of `document` moved from schema OLD to schema NEW."""
+    return apply(STEPS, document)
+'''
+    text = scaffold(TREE, TREE_NEW)
+    assert text == expected
+    document = {
+        "name": "a",
+        "legacy": 1,
+        "children": [{"name": "b", "legacy": 2, "children": [{"name": "c", "legacy": 3}]}],
+    }
+    assert load(text)["migrate"](document) == {
+        "name": "a",
+        "children": [{"name": "b", "children": [{"name": "c"}]}],
+    }
+
+
+def tree(node: dict, **extra: object) -> dict:
+    """Build a schema whose property `tree` is the definition `node`, which has `kids` of itself."""
+    node = {
+        **node,
+        "properties": {**node["properties"], "kids": {"items": {"$ref": "#/$defs/node"}}},
+    }
+    return {**obj(tree={"$ref": "#/$defs/node"}, **extra), "$defs": {"node": node}}
+
+
+def test_recursive_definition_at_a_property() -> None:
+    """A definition that contains itself is migrated at every level where it is used.
+
+    Here the definition sits under `$defs` and is used at a property, not at
+    the root, and gains a required property with a default. Each nested node
+    has to get the default, or the nested ones would fail the new schema.
+    """
+    old = tree(obj(name={}))
+    new = tree({**obj(name={}, label={"default": "none"}), "required": ["label"]})
+    assert calls(old, new) == [
+        "fill('/tree/label', 'none'),",
+        "recursive(",
+        "'/tree/kids/*',",
+        "['/kids/*'],",
+        "fill('/label', 'none'),",
+        "),",
+    ]
+    document = {"tree": {"name": "a", "kids": [{"kids": [{"label": "set"}]}]}}
+    assert load(scaffold(old, new))["migrate"](document) == {
+        "tree": {
+            "name": "a",
+            "label": "none",
+            "kids": [{"label": "none", "kids": [{"label": "set"}]}],
+        }
+    }
+
+
+def test_no_recursive_step_without_a_breaking_change_inside() -> None:
+    """A recursive definition that did not break gets no step, wherever it is used.
+
+    An empty repetition would only be noise in a file someone has to read.
+    """
+    old = tree(obj(name={}), gone={})
+    new = tree(obj(name={}, extra={}))
+    assert calls(old, new) == ["drop('/gone'),"]
+
+
+UNTANGLED = "todo({!r}, 'recursive: repeat the steps at every level'),"
+
+
+def meta(schema: dict) -> dict:
+    """Add a definition `meta` that contains itself, for the nodes of `tree` to hold."""
+    return {**schema, "$defs": {**schema["$defs"], "meta": obj(up={"$ref": "#/$defs/meta"})}}
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        # The place where the schema refers back is inside a branch, which
+        # data does not record.
+        (
+            {
+                **obj(t={"oneOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]}),
+                "$defs": {"node": obj(legacy={}, kids={"items": {"$ref": "#/$defs/node"}})},
+            },
+            {
+                **obj(t={"oneOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]}),
+                "$defs": {"node": obj(kids={"items": {"$ref": "#/$defs/node"}})},
+            },
+            [
+                "todo('/t/oneOf:0/legacy', 'path removed'),",
+                UNTANGLED.format("/t/oneOf:0/kids/*"),
+            ],
+        ),
+        # One of the two ways down from a node goes through a branch. The
+        # place reached through `kids` is not in a branch itself, but the
+        # repetition from it would have to pass through one.
+        (
+            tree(obj(legacy={}, next={"anyOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]})),
+            tree(obj(next={"anyOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]})),
+            [
+                "drop('/tree/legacy'),",
+                UNTANGLED.format("/tree/kids/*"),
+                UNTANGLED.format("/tree/next/anyOf:0"),
+            ],
+        ),
+        # The definition contains itself at a different place in each
+        # version, so no way down is the same in both.
+        (
+            {
+                **obj(p={"$ref": "#/$defs/x"}),
+                "$defs": {"x": obj(legacy={}, a={"$ref": "#/$defs/x"})},
+            },
+            {"$ref": "#/$defs/x", "$defs": {"x": obj(p=obj(a={"$ref": "#/$defs/x"}))}},
+            ["drop('/p/legacy'),", UNTANGLED.format("/p/a")],
+        ),
+        # Each node holds a second structure that contains itself. Its levels
+        # would need a repetition inside the repetition.
+        (
+            meta(tree(obj(legacy={}, meta={"$ref": "#/$defs/meta"}))),
+            meta(tree(obj(meta={"$ref": "#/$defs/meta"}))),
+            ["drop('/tree/legacy'),", UNTANGLED.format("/tree/kids/*")],
+        ),
+    ],
+)
+def test_recursion_left_to_a_person(old: dict, new: dict, expected: list) -> None:
+    """When the repetition cannot be written mechanically, it is one `todo`.
+
+    Repeating the steps by a wrong or partial route would leave some levels
+    unmigrated while the file looked finished. A `todo` stops the migration
+    until a person has written the repetition.
+    """
+    assert calls(old, new) == expected
+
+
+def test_type_change_inside_a_recursive_definition() -> None:
+    """The rule for a field whose type changed holds at every level too.
+
+    The definition's own changes get the same steps as the first level, so a
+    removed field under an object that became a list is a `todo` there as well.
+    """
+    old = tree(obj(meta=obj(b={})))
+    new = tree(obj(meta={"type": "array", "items": obj()}))
+    steps = calls(old, new)
+    assert steps[steps.index("recursive(") :] == [
+        "recursive(",
+        "'/tree/kids/*',",
+        "['/kids/*'],",
+        "todo('/meta', 'type changed'),",
+        "todo('/meta/*', 'items added'),",
+        "todo('/meta/b', 'path removed'),",
+        "),",
+    ]
+
+
+def mutual(*extra: str) -> dict:
+    """Build two definitions that each contain themselves and each other."""
+    a = obj(b={"$ref": "#/$defs/b"}, self={"$ref": "#/$defs/a"}, **{name: {} for name in extra})
+    b = obj(a={"$ref": "#/$defs/a"}, self={"$ref": "#/$defs/b"})
+    return {**obj(x={"$ref": "#/$defs/a"}), "$defs": {"a": a, "b": b}}
+
+
+def test_mutually_recursive_definitions() -> None:
+    """Definitions that refer to each other end in a finite, fixed file.
+
+    Each place that refers back is looked at once and not followed further,
+    so the planning cannot run forever. The nesting of one recursion inside
+    the other is left to a person, and the result does not depend on key
+    order.
+    """
+    old, new = mutual("gone"), mutual()
+    assert calls(old, new) == [
+        "drop('/x/gone'),",
+        UNTANGLED.format("/x/b/a"),
+        UNTANGLED.format("/x/b/self"),
+        UNTANGLED.format("/x/self"),
+    ]
+    assert scaffold(reordered(old), reordered(new)) == scaffold(old, new)
+
+
+def test_a_line_break_in_a_name_cannot_add_code_to_a_recursive_step() -> None:
+    """Names from the schema stay inside comments and strings in a recursive step too.
+
+    The name of the removed field lands in a comment indented inside the
+    step, and the name of the way down lands in the step's own comment.
+    """
+    name = "x\nraise SystemExit('injected')\n#"
+    old = {"properties": {name: {}, f"{name}k": {"items": {"$ref": "#"}}}}
+    new = {"properties": {f"{name}k": {"items": {"$ref": "#"}}}}
+    text = scaffold(old, new)
+    assert "\nraise" not in text
+    migrate = load(text)["migrate"]
+    document = {name: 1, f"{name}k": [{name: 2, f"{name}k": [{name: 3}]}]}
+    assert migrate(document) == {f"{name}k": [{f"{name}k": [{}]}]}
+
+
+def test_recursion_through_a_keyword_that_is_not_followed_is_not_silent() -> None:
+    """A schema can contain itself through `additionalProperties` and similar keywords.
+
+    Those are compared as whole values, so no step can reach the nested
+    levels. Leaving them unmigrated without a word is the worst outcome a
+    migration can have, so the place gets a step that raises. With nothing
+    breaking in the definition there is nothing to repeat and no step.
+    """
+
+    def node(extra: dict) -> dict:
+        return {"properties": {"name": {}, **extra}, "additionalProperties": {"$ref": "#"}}
+
+    steps = plan(node({"legacy": {"type": "string"}}), node({}))
+    assert [helper for helper, _, _ in steps] == ["drop", "todo"]
+    assert steps[1][1] == [
+        "# recursive  /  through additionalProperties",
+        "todo('/', 'recursive through additionalProperties: repeat the steps at every level'),",
+    ]
+    assert plan(node({}), node({"note": {"type": "string"}})) == []
