@@ -73,7 +73,24 @@ RULES = [
     # included. The tool does not know what they mean, so a person must look.
     ({}, {"pattern": "a"}, ("/", "pattern", "breaking")),
     ({"pattern": "a"}, {}, ("/", "pattern", "breaking")),
-    ({"oneOf": [{}]}, {"oneOf": [{}, {}]}, ("/", "oneOf", "breaking")),
+    # A `oneOf` or `anyOf` branch is an alternative: a new one accepts more
+    # but is a new shape to handle, like a new enum value, and a lost one
+    # rejects data that matched it. An `allOf` branch is a condition, so the
+    # directions are reversed.
+    ({"oneOf": [{}]}, {"oneOf": [{}, {}]}, ("/oneOf:1", None, "warning")),
+    ({"anyOf": [{}, {}]}, {"anyOf": [{}]}, ("/anyOf:1", None, "breaking")),
+    ({"allOf": [{}]}, {"allOf": [{}, {}]}, ("/allOf:1", None, "breaking")),
+    ({"allOf": [{}, {}]}, {"allOf": [{}]}, ("/allOf:1", None, "compatible")),
+    # A combinator appearing on a node is new conditions on it, whatever its
+    # kind; one disappearing only takes conditions away. Either is one change
+    # on the node, not one per branch.
+    ({}, {"oneOf": [{}, {}]}, ("/", "oneOf", "breaking")),
+    ({"allOf": [{}, {}]}, {}, ("/", "allOf", "compatible")),
+    # An empty list has no branches and stays a whole value. Going from it to
+    # branches or back is still exactly one change.
+    ({"oneOf": []}, {"oneOf": [{}]}, ("/", "oneOf", "breaking")),
+    ({"anyOf": [{}]}, {"anyOf": []}, ("/", "anyOf", "breaking")),
+    ({"oneOf": []}, {}, ("/", "oneOf", "breaking")),
     # Whole fields: a new required field and a removed field block, a new
     # optional field only warns.
     (obj(), {**obj(a={}), "required": ["a"]}, ("/a", None, "breaking")),
@@ -117,6 +134,66 @@ def test_only_topmost_path_of_a_subtree() -> None:
     assert found(nested, obj()) == [("/a", None, "breaking")]
 
 
+def test_change_inside_a_branch() -> None:
+    """A change inside a branch is reported at the branch, with the normal rules.
+
+    Otherwise a one-word edit deep inside a `oneOf` would only say that the
+    whole `oneOf` changed, and somebody would have to diff it by hand.
+    """
+    old = obj(pet={"oneOf": [obj(name={}), {"type": "string"}]})
+    new = obj(pet={"oneOf": [obj(name={"maxLength": 9}), {"type": "string"}]})
+    assert found(old, new) == [("/pet/oneOf:0/name", "maxLength", "breaking")]
+    # Combinators nest, and `required` inside a branch works as anywhere else.
+    old = {"allOf": [{"anyOf": [{"required": ["a"]}]}]}
+    new = {"allOf": [{"anyOf": [{"required": ["b"]}]}]}
+    assert found(old, new) == [("/allOf:0/anyOf:0", "required names", "breaking")]
+
+
+@pytest.mark.parametrize(
+    ("branches", "paths"),
+    [
+        # A `const` names the branch, as is for a string, in canonical JSON
+        # otherwise, and escaped like a property name.
+        ([{"const": "cat"}, {"const": 1}, {"const": "a/b"}], ["cat", "1", "a~1b"]),
+        # A string `title` names it when there is no `const`.
+        ([{"title": "Cat"}, {"title": 1}, True], ["Cat", "1", "2"]),
+        # Names that clash cannot tell branches apart, so all use the index,
+        # including a clash between a name and another branch's index.
+        ([{"const": "x"}, {"title": "x"}], ["0", "1"]),
+        ([{}, {"const": "0"}], ["0", "1"]),
+    ],
+)
+def test_branch_labels(branches: list, paths: list) -> None:
+    """Branches are named by what they are where possible, by position otherwise.
+
+    The name is what pairs a branch in the old schema with one in the new.
+    """
+    assert [p for p in flatten({"oneOf": branches}) if p != "/"] == [f"/oneOf:{p}" for p in paths]
+
+
+def test_reordered_named_branches_are_unchanged() -> None:
+    """Moving named branches around is not a change.
+
+    A third party inserting a branch at the top, or sorting them, would
+    otherwise make every branch look removed and added again.
+    """
+    cat, dog = {"title": "cat", "type": "object"}, {"title": "dog", "type": "string"}
+    assert found({"anyOf": [cat, dog]}, {"anyOf": [dog, cat]}) == []
+    assert found({"anyOf": [cat]}, {"anyOf": [dog, cat]}) == [("/anyOf:dog", None, "warning")]
+
+
+def test_only_topmost_path_through_branches() -> None:
+    """The one-change-per-subtree rule holds across branches too.
+
+    A property inside a new branch is part of the branch, and the branches of
+    a new property are part of the property.
+    """
+    old = {"oneOf": [{"title": "a"}]}
+    new = {"oneOf": [{"title": "a"}, {**obj(x={}), "title": "b", "required": ["x"]}]}
+    assert found(old, new) == [("/oneOf:b", None, "warning")]
+    assert found(obj(), obj(p={"allOf": [obj(x={})]})) == [("/p", None, "warning")]
+
+
 def test_flatten_keeps_everything_visible() -> None:
     """Awkward input is recorded somewhere instead of being dropped.
 
@@ -134,6 +211,12 @@ def test_flatten_keeps_everything_visible() -> None:
     # A property named `*` would share its path with the array items.
     with pytest.raises(SchemaError):
         flatten({**obj(**{"*": {}}), "items": {}})
+    # A property named like a branch would share its path with the branch.
+    with pytest.raises(SchemaError):
+        flatten({**obj(**{"oneOf:0": {}}), "oneOf": [{}]})
+    # A combinator that is not a non-empty list has no branches to follow.
+    assert flatten({"oneOf": []}) == {"/": {"required": False, "oneOf": []}}
+    assert flatten({"anyOf": {}}) == {"/": {"required": False, "anyOf": {}}}
 
 
 DEFS = {"$defs": {"s": {"type": "string"}, "t": {"$ref": "#/$defs/s"}, "a/b": {"minimum": 1}}}
@@ -209,7 +292,8 @@ def test_fingerprint_ignores_key_order_and_whitespace() -> None:
 
 
 # A schema with one of everything the tool has to cope with: required fields,
-# an enum, bounds, an array, a nested object, a `oneOf`, an `if`/`then`,
+# an enum, bounds, an array, a nested object, a `oneOf` with unnamed branches,
+# an `anyOf` with branches named by `const` and `title`, an `if`/`then`,
 # references with and without keywords beside them, a recursive definition,
 # and a definition that nothing uses.
 SAMPLE = {
@@ -225,6 +309,7 @@ SAMPLE = {
         "owner": {"type": "object", "properties": {"email": {"type": "string", "format": "email"}}},
         "value": {"oneOf": [{"type": "string"}, {"type": "number", "exclusiveMaximum": 10}]},
         "tree": {"$ref": "#/$defs/node"},
+        "shape": {"anyOf": [{"const": "circle"}, {"title": "Box", "required": ["w"]}]},
     },
     "if": {"properties": {"kind": {"const": "a"}}},
     "then": {"required": ["name"]},
@@ -290,3 +375,16 @@ def test_every_edit_outside_unreferenced_definitions_is_reported() -> None:
     # Guards the test itself: if the skips above ever swallowed most of the
     # edits, the loop would pass while checking next to nothing.
     assert checked >= 100
+
+
+def test_property_named_like_a_branch_is_a_property() -> None:
+    """A property may be called `allOf:x`, which is also how a branch path ends.
+
+    Removing an `allOf` branch is compatible, while removing a property is
+    breaking. Telling the two apart by the path text would give the property
+    the wrong severity, so the row itself says whether it is a branch.
+    """
+    old = {"properties": {"allOf:x": {"type": "string"}, "a": {}}}
+    new = {"properties": {"a": {}}}
+    assert [change.severity for change in diff(old, new)] == ["breaking"]
+    assert [change.reason for change in diff(new, old)] == ["optional property added"]

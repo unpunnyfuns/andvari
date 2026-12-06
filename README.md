@@ -103,16 +103,21 @@ class Record(BaseModel):
 | `type`                                                    | compatible when widened (`number` covers `integer`) or removed, otherwise breaking |
 | `enum`                                                    | breaking when added or a value is gone, warning when values are only added, compatible when removed |
 | `minimum`, `minLength`, `minItems`, ... and the `max` set | breaking when added or tightened, compatible when loosened or removed; a non-numeric value is breaking |
+| `oneOf` / `anyOf` branch                                  | warning when added, breaking when removed                      |
+| `allOf` branch                                            | breaking when added, compatible when removed                   |
+| `oneOf`, `anyOf`, `allOf` on an existing node             | breaking when added, compatible when removed; one change, branches not listed |
 | Any other keyword                                         | breaking when added, removed or changed                        |
 
 ## What is compared
 
-Local `$ref`s (`#/...`) are inlined first; a remote or unresolvable `$ref` is an error. A `$ref` with sibling keywords becomes `allOf: [target, siblings]` when the two share a keyword, otherwise the siblings are merged into the target. `properties` and `items` are followed and each node gets a path (`/`, `/owner`, `/tags/*`). Every other keyword on a node is compared as a whole value.
+Local `$ref`s (`#/...`) are inlined first; a remote or unresolvable `$ref` is an error. A `$ref` with sibling keywords becomes `allOf: [target, siblings]` when the two share a keyword, otherwise the siblings are merged into the target. `properties`, `items` and the branches of a non-empty `oneOf`, `anyOf` or `allOf` list are followed and each node gets a path (`/`, `/owner`, `/tags/*`, `/pet/oneOf:cat`, `/pet/oneOf:cat/name`). A branch is labelled by its `const` (a non-string value in canonical JSON), else by a string `title`, else by its index; if two labels in one list are equal, every branch in that list uses its index. Every other keyword on a node is compared as a whole value.
 
 ## Limits
 
 - It compares what the schemas say. It does not decide which data is valid.
-- A change inside a combinator or conditional (`oneOf`, `anyOf`, `allOf`, `if`, ...) is reported as "changed", whatever its effect.
+- A change inside a keyword that is not followed (`not`, `if`/`then`/`else`, `prefixItems`, `additionalProperties`, ...) is reported as "changed", whatever its effect.
+- An added `oneOf` branch is rated warning, although data that now matches two branches is rejected.
+- Branches without `const` or `title` are matched by position, so inserting one before others reports the later ones as changed.
 - Generated models can be looser than the schema, because the generator cannot express every constraint.
 - A change to a definition nothing references changes the fingerprint but lists no change; the command still exits 1.
 

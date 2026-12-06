@@ -9,9 +9,10 @@ The comparison works on what the schemas say, not on which data they accept:
 3. `diff` compares the two tables row by row and keyword by keyword, and
    `classify` labels each difference with a severity.
 
-Only `properties` and `items` are followed into. Everything else on a field
-(`oneOf`, `if`, `pattern`, ...) is compared as one value: if it differs at all,
-that is reported, with no attempt to work out what the difference means.
+Only `properties`, `items` and the branches of `oneOf`, `anyOf` and `allOf`
+are followed into. Everything else on a field (`not`, `if`, `pattern`, ...) is
+compared as one value: if it differs at all, that is reported, with no attempt
+to work out what the difference means.
 """
 
 import hashlib
@@ -32,6 +33,10 @@ UPPER_BOUNDS = ("maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProp
 # change can be a loosening (accepts more than before) and therefore harmless.
 # A change to any other keyword is always reported as breaking.
 RELAXABLE = ("required", "type", "enum", *LOWER_BOUNDS, *UPPER_BOUNDS)
+
+# Keywords holding a list of schemas whose branches are followed into, each
+# on a path segment of its own such as `oneOf:cat`.
+COMBINATORS = ("oneOf", "anyOf", "allOf")
 
 # Stands for "this keyword is not set", which is different from it being set
 # to null. `None` cannot be used because `{"const": null}` is a real schema.
@@ -143,12 +148,40 @@ def inline_refs(schema: dict) -> dict:
     return {key: value for key, value in expanded.items() if key not in ("definitions", "$defs")}
 
 
+def escape(name: str) -> str:
+    """Escape `~` and `/` in a path segment so the path stays unambiguous."""
+    return name.replace("~", "~0").replace("/", "~1")
+
+
+def branch_labels(branches: list) -> list[str]:
+    """Name each branch of a combinator: its `const`, else its `title`, else its index.
+
+    A name that stays with the branch means a third party inserting or
+    reordering branches does not make every branch after it look changed.
+    Names that clash cannot tell branches apart, so then all fall back to the
+    index.
+    """
+    labels = []
+    for index, branch in enumerate(branches):
+        if isinstance(branch, dict) and "const" in branch:
+            value = branch["const"]
+            labels.append(value if isinstance(value, str) else canonical(value))
+        elif isinstance(branch, dict) and isinstance(branch.get("title"), str):
+            labels.append(branch["title"])
+        else:
+            labels.append(str(index))
+    if len(set(labels)) < len(labels):
+        labels = [str(index) for index in range(len(branches))]
+    return [escape(label) for label in labels]
+
+
 def flatten(node: object, path: str = "/", required: bool = False, out: dict | None = None) -> dict:
     """Turn a schema into a table of `path -> keywords set on that field`.
 
-    The root is `/`, a property is `/name`, the items of an array are `/name/*`.
-    Each row carries a `required` flag saying whether the parent demands the
-    field, followed by the field's own keywords exactly as written.
+    The root is `/`, a property is `/name`, the items of an array are `/name/*`,
+    a branch of a combinator is `/name/oneOf:label`. Each row carries a
+    `required` flag saying whether the parent demands the field, followed by
+    the field's own keywords exactly as written.
     """
     out = {} if out is None else out
 
@@ -165,6 +198,9 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
 
     # The keywords that are followed into rather than stored on the row.
     walked = {key for key in ("properties", "items") if isinstance(node.get(key), dict)}
+    # An empty or malformed combinator has no branches to follow, so it stays
+    # on the row as a whole value.
+    walked |= {key for key in COMBINATORS if isinstance(node.get(key), list) and node[key]}
     skipped = walked | {"required", "definitions", "$defs"}
     out[path] = {
         "required": required,
@@ -189,11 +225,16 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
 
     prefix = "" if path == "/" else path
     for name, child in properties.items():
-        # Escape `/` and `~` in the name so the path stays unambiguous.
-        escaped = name.replace("~", "~0").replace("/", "~1")
-        flatten(child, f"{prefix}/{escaped}", name in names, out)
+        flatten(child, f"{prefix}/{escape(name)}", name in names, out)
     if "items" in walked:
         flatten(node["items"], f"{prefix}/*", False, out)
+    for key in COMBINATORS:
+        if key in walked:
+            for label, branch in zip(branch_labels(node[key]), node[key], strict=True):
+                flatten(branch, f"{prefix}/{key}:{label}", False, out)
+                # Mark the row as a branch. The path alone cannot say so,
+                # because a property may be named `oneOf:cat` as well.
+                out[f"{prefix}/{key}:{label}"]["branch of"] = key
     return out
 
 
@@ -260,33 +301,75 @@ def parent(path: str) -> str:
     return path.rsplit("/", 1)[0] or "/"
 
 
+def branched(table: dict) -> set:
+    """Return the `(node path, keyword)` pairs whose branches were followed."""
+    return {(parent(path), row["branch of"]) for path, row in table.items() if "branch of" in row}
+
+
+def branch_change(path: str, keyword: str, other: dict, added: bool) -> Change | None:
+    """Label a branch of the combinator `keyword` that exists in one version only.
+
+    `other` is the table of the version without the branch. Returns None when
+    the keyword comparison on the row reports the difference instead.
+    """
+    node = parent(path)
+    verb = "added" if added else "removed"
+    if (node, keyword) in branched(other):
+        # Each `allOf` branch is one more condition to meet, so adding one
+        # narrows and removing one widens. Each `oneOf` or `anyOf` branch is
+        # one more alternative, which is the other way round. A new
+        # alternative is a warning for the same reason a new `enum` value is.
+        narrows = added == (keyword == "allOf")
+        severity = "breaking" if narrows else "warning" if added else "compatible"
+        return Change(path, None, severity, f"branch {verb}")
+    if keyword in other[node]:
+        # The other version has the keyword as a whole value, such as an empty
+        # list, and the keyword comparison on the row reports the difference.
+        return None
+    # The whole combinator appeared or went. Its branches would all say the
+    # same thing, so it is one change on the node. New conditions are
+    # breaking whatever the combinator, and dropping them accepts more.
+    return Change(node, keyword, "breaking" if added else "compatible", f"{keyword} {verb}")
+
+
 def diff(old: dict, new: dict) -> list[Change]:
     """List every difference between two schemas, sorted by path then keyword."""
     before = flatten(inline_refs(old))
     after = flatten(inline_refs(new))
     gone = before.keys() - after.keys()
     fresh = after.keys() - before.keys()
-    changes = []
+    # A set, because every branch of an added or removed combinator yields
+    # the same single change.
+    changes = set()
 
     # Removed fields. When a whole object goes, only the object is reported,
     # not every field that was inside it.
     for path in gone:
-        if parent(path) not in gone:
-            changes.append(Change(path, None, "breaking", "path removed"))
+        if parent(path) in gone:
+            continue
+        if keyword := before[path].get("branch of"):
+            if change := branch_change(path, keyword, after, added=False):
+                changes.add(change)
+        else:
+            changes.add(Change(path, None, "breaking", "path removed"))
 
     # Added fields, with the same rule for whole objects.
     for path in fresh:
         if parent(path) in fresh:
             continue
         if after[path]["required"]:
-            changes.append(Change(path, None, "breaking", "required property added"))
+            changes.add(Change(path, None, "breaking", "required property added"))
+        elif keyword := after[path].get("branch of"):
+            if change := branch_change(path, keyword, before, added=True):
+                changes.add(change)
         elif path.endswith("/*"):
             # An array that had no item schema accepted anything in it.
-            changes.append(Change(path, None, "breaking", "items added"))
+            changes.add(Change(path, None, "breaking", "items added"))
         else:
-            changes.append(Change(path, None, "warning", "optional property added"))
+            changes.add(Change(path, None, "warning", "optional property added"))
 
     # Fields present in both: compare every keyword either side has.
+    followed = branched(before) | branched(after)
     for path in before.keys() & after.keys():
         a, b = before[path], after[path]
         for key in a.keys() | b.keys():
@@ -296,8 +379,15 @@ def diff(old: dict, new: dict) -> list[Change]:
                 differs = True
             else:
                 differs = canonical(old_value) != canonical(new_value)
-            if differs:
-                changes.append(Change(path, key, *classify(key, old_value, new_value)))
+            if not differs:
+                continue
+            if (path, key) in followed:
+                # The keyword is missing from one row only because its
+                # branches were followed there. It went from a whole value to
+                # branches or back, which is a change, not an addition.
+                changes.add(Change(path, key, "breaking", f"{key} changed"))
+            else:
+                changes.add(Change(path, key, *classify(key, old_value, new_value)))
 
     # The loops above run over sets, whose order is not fixed. Sorting makes
     # the output the same on every run.
