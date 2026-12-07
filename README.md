@@ -1,8 +1,8 @@
 # andvari
 
-Deterministic diff of two versions of a JSON Schema, Pydantic models from one, and a migration scaffold between two.
+Deterministic diff of two versions of a JSON Schema, and a migration scaffold between them.
 
-`andvari diff` lists what changed between two versions of a schema, with a severity for each change. `andvari models` writes Pydantic v2 models for a schema. `andvari migration` writes a Python file that moves stored JSON documents from the old version to the new one, with every decision left as a step to fill in.
+`andvari diff` lists what changed between two versions of a schema, with a severity for each change. `andvari migration` writes a Python file that moves stored JSON documents from the old version to the new one, with every decision left as a step to fill in.
 
 > Andvari was a dwarf who lived beneath a waterfall, often in the shape of a pike, and kept a hoard of gold. Loki caught him in a net and took all of it, down to the last ring. Andvari could not stop him, so he laid a curse on the ring: it would be the death of whoever owned it.
 >
@@ -10,13 +10,43 @@ Deterministic diff of two versions of a JSON Schema, Pydantic models from one, a
 
 ## Purpose
 
-Use it for a schema that someone else publishes and may change without notice. Keep a copy of the schema in your repository. In CI, fetch the current schema and run andvari against the copy: any difference fails the build and prints what changed. To accept a change, replace the copy, regenerate the models, write a migration for stored documents, fix what no longer fits and commit.
+andvari is for code that depends on a JSON Schema someone else publishes and may change without notice. It tells you when the schema changed, how serious each change is, and which stored documents need to move.
 
-All three commands are deterministic. They use no network and no clock, so the output depends only on the input files.
+Both commands are deterministic. They use no network and no clock, so the output depends only on the input files. andvari has no runtime dependencies.
 
-## Usage
+| Module            | Contents                                                       |
+| ----------------- | -------------------------------------------------------------- |
+| `andvari.diff`    | Fingerprint, flatten and compare two schemas                   |
+| `andvari.migrate` | The migration helpers and the scaffold writer                  |
+| `andvari.cli`     | The `andvari` command                                          |
 
-Run `andvari diff <old.json> <new.json>`:
+## Install
+
+```sh
+pip install andvari
+```
+
+## Watch a schema in CI
+
+1. Commit a copy of the schema to your repository.
+2. In CI, fetch the current schema and run `andvari diff` with the copy as the old version. Any difference exits 1, which fails the build, and prints what changed.
+
+To accept a change:
+
+1. Replace the copy with the current schema.
+2. Regenerate what is built from the schema, such as models. See [Models](#models).
+3. Run `andvari migration` and fill in its steps. See [Write a migration](#write-a-migration).
+4. Fix the code that no longer fits, then commit.
+
+## Compare two schemas
+
+To compare two versions, run:
+
+```sh
+andvari diff OLD_SCHEMA NEW_SCHEMA
+```
+
+Replace `OLD_SCHEMA` and `NEW_SCHEMA` with the paths to the two JSON files. For example, with these two files:
 
 ```text
 $ cat old.json
@@ -51,48 +81,25 @@ annotation  /id  description  description added
 5 changes: 2 breaking, 1 warning, 1 compatible, 1 annotation
 ```
 
-The fingerprints are the SHA-256 of each schema's canonical JSON (sorted keys, no whitespace), so key order and formatting do not count as changes.
+Each line is `severity  path  keyword  reason`, with `-` when the change is to the whole path. The fingerprints are the SHA-256 of each schema's canonical JSON (sorted keys, no whitespace), so key order and formatting don't count as changes. For the meaning of each severity, see [Severity](#severity).
+
+Both commands exit with one of these codes:
 
 | Exit code | Meaning                                                                    |
 | --------- | -------------------------------------------------------------------------- |
-| 0         | `diff`: same fingerprint, prints `unchanged`. `models`, `migration`: file written |
-| 1         | The schemas differ                                                         |
-| 2         | Unreadable file, invalid JSON, schema not an object, or a `$ref` that cannot be inlined (`diff`); the generator failed (`models`); the output file exists (`migration`); wrong arguments |
+| 0         | `diff`: same fingerprint, prints `unchanged`. `migration`: file written    |
+| 1         | `diff`: the schemas differ                                                 |
+| 2         | Unreadable file, invalid JSON, schema not an object, a `$ref` that can't be inlined, the output file exists (`migration`), or wrong arguments |
 
-Run `andvari models <schema.json> <out.py> [--class-name NAME]` to write Pydantic v2 models. The same schema and class name always give the same file; remote `$ref`s are not fetched.
+## Write a migration
 
-```text
-$ cat schema.json
-{
-  "type": "object",
-  "required": ["id"],
-  "properties": {
-    "id": {"type": "integer"},
-    "status": {"enum": ["open", "closed"]}
-  }
-}
-$ andvari models schema.json models.py --class-name Record
-$ cat models.py
-# generated by andvari from a JSON Schema; do not edit
+To write a migration scaffold, run:
 
-from __future__ import annotations
-
-from enum import Enum
-
-from pydantic import BaseModel
-
-
-class Status(Enum):
-    open = 'open'
-    closed = 'closed'
-
-
-class Record(BaseModel):
-    id: int
-    status: Status | None = None
+```sh
+andvari migration OLD_SCHEMA NEW_SCHEMA OUT_FILE
 ```
 
-Run `andvari migration <old.json> <new.json> <out.py>` to write a migration scaffold. On the `old.json` and `new.json` above:
+Replace `OUT_FILE` with the path of the Python file to write. andvari never overwrites it; delete the file to generate it again. With the two files from [Compare two schemas](#compare-two-schemas):
 
 ```text
 $ andvari migration old.json new.json migration.py
@@ -124,16 +131,27 @@ def migrate(document: dict) -> dict:
     return apply(STEPS, document)
 ```
 
-Replace each `todo` with a real step, then call `migrate(document)` on each stored document. It returns a migrated copy and leaves the input alone. The helpers live in `andvari.migrate`; each takes a diff path and does nothing where a document lacks the path. In a path, `*` is every element of a list, `~` every value of an object, `~{regex}` every value of an object whose key the regex matches (`re.search`), and `~[n]` element `n` of a list:
+To finish the migration:
 
-| Helper                 | Effect                                                                  |
-| ---------------------- | ----------------------------------------------------------------------- |
-| `drop(path)`           | Deletes the value                                                       |
-| `fill(path, value)`    | Sets a copy of `value` where the parent object lacks the key; never overwrites |
-| `rename(path, name)`   | Moves the value to the key `name` beside it; raises if `name` is set     |
-| `convert(path, function)` | Replaces each value with `function(value)`; the path may end in `*`, `~`, `~{regex}` or `~[n]` |
-| `todo(path, reason)`   | Raises `NotImplementedError` when the migration runs                    |
+1. Replace each `todo` with a step built from the helpers in the next table.
+2. Call `migrate(document)` on each stored document at schema `OLD`. It returns a migrated copy and leaves the input unchanged.
+
+The summary line counts top-level steps only. The application that runs the migration needs andvari installed, because the file imports `andvari.migrate`.
+
+### Helpers
+
+Each helper takes a path in the diff's form (see [Paths](#paths)) and does nothing where a document lacks the path:
+
+| Helper                           | Effect                                                                  |
+| -------------------------------- | ----------------------------------------------------------------------- |
+| `drop(path)`                     | Deletes the value                                                       |
+| `fill(path, value)`              | Sets a copy of `value` where the parent object lacks the key; never overwrites |
+| `rename(path, name)`             | Moves the value to the key `name` beside it; raises if `name` is set     |
+| `convert(path, function)`        | Replaces each value with `function(value)`; the path may end in `*`, `~`, `~{regex}` or `~[n]` |
+| `todo(path, reason)`             | Raises `NotImplementedError` when the migration runs                    |
 | `recursive(path, loops, *steps)` | Runs `steps` on each node `path` reaches (`/` is the document itself), then on each node that a path in `loops` leads to from a node, at every depth; the paths in `loops` and `steps` start at a node |
+
+### Steps andvari writes
 
 Only breaking changes get a step. The first row that matches applies:
 
@@ -149,14 +167,16 @@ Only breaking changes get a step. The first row that matches applies:
 | Required property added, or `required` became true        | `fill` with the new `default`, else `todo` |
 | Anything else                                             | `todo`                                     |
 
-A recursive schema keeps a `$ref` in place where it refers back into itself, such as `{"items": {"$ref": "#"}}`. For each path where both versions keep the same `$ref`, the definition it points at is compared on its own, with paths relative to the definition, and its breaking changes get steps by the table above. After the other steps, these go into one `recursive` step at that path, with the paths inside the definition where both versions refer back to it as `loops`. A definition with no breaking change gets no step. The summary line counts top-level steps only: `N steps: a drop, b fill, c recursive, d todo`.
+A recursive schema keeps a `$ref` in place where it refers back into itself, such as `{"items": {"$ref": "#"}}`. For each path where both versions keep the same `$ref`:
 
-- It never overwrites `out.py`. Delete the file to generate it again.
-- Data does not record which branch it matched, so a step inside a `oneOf`, `anyOf` or `allOf` branch is always `todo`.
-- It does not check that a migrated document is valid against the new schema.
-- A migration only makes sense on documents at schema `OLD`. The tool does not record which version a document is at.
+1. andvari compares the definition the `$ref` points at on its own, with paths relative to the definition, and writes steps for its breaking changes by the table above.
+2. It puts those steps into one `recursive` step at that path, after the other steps. The `loops` are the paths inside the definition where both versions refer back to it.
+
+A definition with no breaking change gets no step.
 
 ## Severity
+
+`diff` rates each change by these rules:
 
 | Change                                                    | Severity                                                       |
 | --------------------------------------------------------- | -------------------------------------------------------------- |
@@ -172,26 +192,49 @@ A recursive schema keeps a `$ref` in place where it refers back into itself, suc
 | `oneOf`, `anyOf`, `allOf` on an existing node             | breaking when added, compatible when removed; one change, branches not listed |
 | Any other keyword                                         | breaking when added, removed or changed                        |
 
-## What is compared
+## Paths
 
-Local `$ref`s (`#/...`) are inlined first; a remote or unresolvable `$ref` is an error. A `$ref` with sibling keywords becomes `allOf: [target, siblings]` when a keyword the two share has different values, otherwise the siblings are merged into the target. `properties`, `items` (an object), `additionalProperties` (an object), each pattern of a non-empty `patternProperties`, each element of a non-empty `prefixItems` list and the branches of a non-empty `oneOf`, `anyOf` or `allOf` list are followed and each node gets a path (`/`, `/owner`, `/tags/*`, `/meta/~`, `/headers/~{^x-}`, `/pair/~[0]`, `/pet/oneOf:cat`, `/pet/oneOf:cat/name`). A `/` in a pattern is written `~1` and a `~` is written `~0`, as in a property name; a property named `~` is `/~0`, so it never shares a path with `~`. A branch is labelled by its `const` (a non-string value in canonical JSON), else by a string `title`, else by its index; if two labels in one list are equal, every branch in that list uses its index. Every other keyword on a node is compared as a whole value.
+andvari inlines local `$ref`s (`#/...`) before comparing; a remote or unresolvable `$ref` is an error. A `$ref` with sibling keywords becomes `allOf: [target, siblings]` when a keyword the two share has different values; otherwise the siblings are merged into the target.
+
+It then gives each node a path, following these keywords:
+
+| Keyword                                  | Path segment     | Example               |
+| ---------------------------------------- | ---------------- | --------------------- |
+| `properties`                             | the name         | `/owner`              |
+| `items` (an object)                      | `*`              | `/tags/*`             |
+| `additionalProperties` (an object)       | `~`              | `/meta/~`             |
+| `patternProperties` (each pattern)       | `~{regex}`       | `/headers/~{^x-}`     |
+| `prefixItems` (each element)             | `~[n]`           | `/pair/~[0]`          |
+| `oneOf`, `anyOf`, `allOf` (each branch)  | `keyword:label`  | `/pet/oneOf:cat/name` |
+
+The root is `/`. A `/` in a name or pattern is written `~1` and a `~` is written `~0`, so a property named `~` is `/~0` and never shares a path with `~`. A branch is labelled by its `const` (a non-string value in canonical JSON), else by a string `title`, else by its index; if two labels in one list are equal, every branch in that list uses its index. An empty `patternProperties`, `prefixItems` or combinator list is not followed. Every other keyword on a node is compared as a whole value.
 
 ## Limits
 
-- It compares what the schemas say. It does not decide which data is valid.
+These apply to `diff`:
+
+- It compares what the schemas say. It doesn't decide which data is valid.
 - A change inside a keyword that is not followed (`not`, `if`/`then`/`else`, `contains`, `propertyNames`, `dependentSchemas`, ...) is reported as "changed", whatever its effect.
 - The list form of `items` from older drafts is not followed.
-- Patterns are ECMA 262 regexes in JSON Schema; migrations match them with Python `re` and `re.ASCII`, so `\d`, `\w` and `\b` match ASCII only, as in ECMA. Python still differs elsewhere: `$` also matches before a final line break, `.` matches `\r`, and `\p{...}`, `(?<name>...)`, `[^]`, `\cX` and `\u{...}` do not compile. A pattern Python cannot compile raises when the migration file loads.
-- A step at or below `~{regex}` also changes declared properties whose names the regex matches, because JSON Schema applies both schemas to them.
-- A step at or below `~` is `todo` when the object also declares `properties` or `patternProperties`, because a path cannot say "only the other keys".
-- A step at or below `*` is `todo` when the array also has `prefixItems`, because `items` then covers only the elements after the prefix.
 - An added `oneOf` branch is rated warning, although data that now matches two branches is rejected.
 - Branches without `const` or `title` are matched by position, so inserting one before others reports the later ones as changed.
-- Generated models can be looser than the schema, because the generator cannot express every constraint.
 - A change to a definition nothing references changes the fingerprint but lists no change; the command still exits 1.
-- A recursive definition is compared once on its own, and recursion nested inside it is not planned further. Its steps become one `todo` instead of `recursive` when the path or a loop is at or inside a combinator branch, or matches one of the two `todo` rules for `~` and `*` above, when no loop is the same in both versions, or when the definition holds a different `$ref` that refers back (a second recursion inside the first). A `$ref` that refers back from inside a keyword that is not followed, such as `not` or the list form of `items`, gives a `todo` at the path holding that keyword, because no step can reach the levels below it.
 
-## Python
+These apply to `migration`:
+
+- It doesn't check that a migrated document is valid against the new schema.
+- It doesn't record which schema version a document is at. A migration is only correct on documents at schema `OLD`.
+- Data doesn't record which branch it matched, so a step inside a `oneOf`, `anyOf` or `allOf` branch is always `todo`.
+- A step at or below `~` is `todo` when the object also declares `properties` or `patternProperties`, because a path can't say "only the other keys".
+- A step at or below `*` is `todo` when the array also has `prefixItems`, because `items` then covers only the elements after the prefix.
+- A step at or below `~{regex}` also changes declared properties whose names the regex matches, because JSON Schema applies both schemas to them.
+- Patterns are ECMA 262 regexes in JSON Schema. Migrations match them with Python `re` and `re.ASCII`, so `\d`, `\w` and `\b` match ASCII only, as in ECMA. Python still differs elsewhere: `$` also matches before a final line break, `.` matches `\r`, and `\p{...}`, `(?<name>...)`, `[^]`, `\cX` and `\u{...}` don't compile. A pattern Python can't compile raises when the migration file loads.
+- A recursive definition is compared once on its own, and recursion nested inside it is not planned further. Its steps become one `todo` instead of `recursive` when the path or a loop is at or inside a combinator branch or matches one of the two `todo` rules for `~` and `*`, when no loop is the same in both versions, or when the definition holds a different `$ref` that refers back (a second recursion inside the first).
+- A `$ref` that refers back from inside a keyword that is not followed, such as `not` or the list form of `items`, gives a `todo` at the path holding that keyword, because no step can reach the levels below it.
+
+## Python API
+
+The package exports `diff`, `fingerprint`, `flatten`, `inline_refs`, `Change`, `SchemaError` and `MISSING`. To list changes from Python:
 
 ```python
 from andvari import diff, fingerprint
@@ -204,6 +247,13 @@ for change in diff(old, new):
     print(change.severity, change.path, change.keyword, change.reason, change.old, change.new)
 ```
 
+The output is:
+
+```text
+False
+breaking /id type type changed integer string
+```
+
 Each change carries what was there before and after:
 
 | Change to           | `old` and `new`                                             |
@@ -212,11 +262,31 @@ Each change carries what was there before and after:
 | A whole path        | The path's row from `flatten`: its keywords and a `required` flag |
 | A whole combinator  | Its branches, as `path -> row`                              |
 
-The side with nothing is `andvari.MISSING`, because `None` is a value a schema can hold. The command line output does not show these values.
+The side with nothing is `andvari.MISSING`, because `None` is a value a schema can hold. The command line output doesn't show these values.
 
-## Setup and tests
+## Models
+
+andvari doesn't write models. To generate Pydantic v2 models with `datamodel-code-generator` so that the same schema always gives the same file, run:
+
+```sh
+datamodel-codegen --input schema.json --output models.py \
+  --input-file-type jsonschema --output-model-type pydantic_v2.BaseModel \
+  --disable-timestamp --formatters builtin --no-allow-remote-refs \
+  --custom-file-header "# generated from a JSON Schema; do not edit" \
+  --class-name Record
+```
+
+`--disable-timestamp` and `--custom-file-header` keep the time and the input file name out of the file. `--formatters builtin` keeps the output independent of other installed formatters. Generated models can be looser than the schema, because the generator can't express every constraint.
+
+## Run the tests
+
+To set up the environment and run the tests, run:
 
 ```sh
 uv sync
 uv run pytest
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

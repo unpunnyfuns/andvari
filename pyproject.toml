@@ -1,7 +1,7 @@
 [project]
 name = "andvari"
-version = "0.5.0"
-description = "Deterministic diff of two versions of a JSON Schema, Pydantic models from one, and a migration scaffold between two"
+version = "0.6.0"
+description = "Deterministic diff of two versions of a JSON Schema, and a migration scaffold between them"
 authors = [
     { name = "unpunnyfuns", email = "unpunnyfuns@gmail.com" }
 ]
@@ -9,9 +9,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = [
-    "datamodel-code-generator==0.106.0",
-]
+dependencies = []
 
 [project.urls]
 Repository = "https://github.com/unpunnyfuns/andvari"

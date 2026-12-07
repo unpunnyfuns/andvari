@@ -87,29 +87,6 @@ def test_missing_file_exits_2(capsys: pytest.CaptureFixture) -> None:
     assert capsys.readouterr().out == ""
 
 
-def test_models_writes_file(tmp_path: Path) -> None:
-    """`andvari models` runs the generator and the class name reaches it.
-
-    This checks the wiring only: that the command line built here is one the
-    generator accepts. What the generator produces is its own business and is
-    covered by its own tests.
-    """
-    schema, out = tmp_path / "s.json", tmp_path / "m.py"
-    schema.write_text('{"type": "object", "properties": {"id": {"type": "integer"}}}')
-    assert main(["models", str(schema), str(out), "--class-name", "Record"]) == 0
-    assert "class Record" in out.read_text()
-
-
-def test_models_not_json_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-    """A generator failure is reported the same way as every other failure."""
-    schema = tmp_path / "s.json"
-    schema.write_text("{not json")
-    assert main(["models", str(schema), str(tmp_path / "m.py")]) == 2
-    out, err = capsys.readouterr()
-    assert out == ""
-    assert err.startswith("error: ")
-
-
 def test_migration_writes_file(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     """`andvari migration` writes the scaffold and prints one line of counts.
 

@@ -1,7 +1,6 @@
 """The `andvari` command.
 
     andvari diff <old.json> <new.json>
-    andvari models <schema.json> <out.py> [--class-name NAME]
     andvari migration <old.json> <new.json> <out.py>
 
 Exit codes: 0 for no difference (or a file written), 1 when the two schemas
@@ -14,15 +13,11 @@ from pathlib import Path
 
 from andvari.diff import Change, SchemaError, describe, diff, fingerprint, one_line
 from andvari.migrate import plan, render
-from andvari.models import generate
 
 # The order in which changes are printed and counted: most serious first.
 SEVERITIES = ("breaking", "warning", "compatible", "annotation")
 
-USAGE = (
-    "usage: andvari diff <old> <new> | andvari models <schema> <out.py> [--class-name NAME]"
-    " | andvari migration <old> <new> <out.py>"
-)
+USAGE = "usage: andvari diff <old> <new> | andvari migration <old> <new> <out.py>"
 
 # The helpers a migration step can start out as, in the order they are counted.
 # Steps inside a `recursive` one are not counted on their own.
@@ -31,18 +26,6 @@ HELPERS = ("drop", "fill", "recursive", "todo")
 # Printed when the fingerprints differ but the comparison found nothing. That
 # happens when the only difference is in a definition that nothing refers to.
 UNLISTED = "no change listed: the difference is in a definition nothing references"
-
-
-def run_models(args: list[str]) -> int:
-    """Handle `andvari models <schema> <out.py> [--class-name NAME]`."""
-    if len(args) == 2:
-        class_name = None
-    elif len(args) == 4 and args[2] == "--class-name":
-        class_name = args[3]
-    else:
-        raise SchemaError(USAGE)
-    generate(Path(args[0]), Path(args[1]), class_name)
-    return 0
 
 
 def load(path: str) -> dict:
@@ -119,8 +102,6 @@ def main(argv: list[str] | None = None) -> int:
     """Run the command line and return the exit code."""
     args = sys.argv[1:] if argv is None else argv
     try:
-        if args[:1] == ["models"]:
-            return run_models(args[1:])
         if args[:1] == ["diff"]:
             return run_diff(args[1:])
         if args[:1] == ["migration"]:
