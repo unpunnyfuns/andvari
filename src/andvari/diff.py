@@ -9,7 +9,8 @@ The comparison works on what the schemas say, not on which data they accept:
 2. `flatten` turns the schema into a flat table: one row per field, keyed by a
    path such as `/address/street`, holding the keywords set on that field.
 3. `compare` goes through the two tables row by row and keyword by keyword,
-   and `classify` labels each difference with a severity. `diff` runs all
+   and `classify` labels each difference with a severity. A removed path
+   and an added one that hold the same data are one move. `diff` runs all
    three steps on two schemas.
 
 Only `properties`, `items`, `additionalProperties`, `patternProperties`,
@@ -130,6 +131,12 @@ INDEX = re.compile(r"0|[1-9][0-9]*")
 # to null. `None` cannot be used because `{"const": null}` is a real schema.
 MISSING = object()
 
+# The severities, most serious first.
+SEVERITIES = ("breaking", "warning", "compatible", "annotation")
+
+# The start of the reason for a path that moved; the new path follows it.
+MOVED = "moved to "
+
 
 class SchemaError(Exception):
     """The input cannot be compared: a bad `$ref`, or two fields on one path."""
@@ -143,9 +150,9 @@ class Change(NamedTuple):
 
     `old` and `new` hold what was there before and after, so that whoever acts
     on a change does not have to look it up again. For a keyword they are its
-    two values. For a whole field they are its row from `flatten`. For a
-    combinator they are its branches, as a table of `path -> row`. The side
-    that has nothing is `MISSING`.
+    two values. For a whole field they are its row from `flatten`, and for a
+    moved field its two rows. For a combinator they are its branches, as a
+    table of `path -> row`. The side that has nothing is `MISSING`.
     """
 
     path: str
@@ -655,16 +662,19 @@ def sides(value: object, added: bool) -> tuple[object, object]:
     return (MISSING, value) if added else (value, MISSING)
 
 
-def branch_change(path: str, keyword: str, own: dict, other: dict, added: bool) -> Change | None:
+def branch_change(
+    path: str, keyword: str, own: dict, other: dict, added: bool, there: str
+) -> Change | None:
     """Label a branch of the combinator `keyword` that exists in one version only.
 
     `own` is the table of the version that has the branch and `other` the
-    table of the version without it. Returns None when the keyword comparison
-    on the row reports the difference instead.
+    table of the version without it, where the node holding the branch is at
+    `there`: its own path, or the path it moved to. Returns None when the
+    keyword comparison on the row reports the difference instead.
     """
     node = parent(path)
     verb = "added" if added else "removed"
-    if (node, keyword) in branched(other):
+    if (there, keyword) in branched(other):
         # Each `allOf` branch is one more condition to meet, so adding one
         # narrows and removing one widens. Each `oneOf` or `anyOf` branch is
         # one more alternative, which is the other way round. A new
@@ -672,7 +682,7 @@ def branch_change(path: str, keyword: str, own: dict, other: dict, added: bool) 
         narrows = added == (keyword == "allOf")
         severity = "breaking" if narrows else "warning" if added else "compatible"
         return Change(path, None, severity, f"branch {verb}", *sides(own[path], added))
-    if keyword in other[node]:
+    if keyword in other[there]:
         # The other version has the keyword as a whole value, such as an empty
         # list, and the keyword comparison on the row reports the difference.
         return None
@@ -682,6 +692,135 @@ def branch_change(path: str, keyword: str, own: dict, other: dict, added: bool) 
     severity = "breaking" if added else "compatible"
     present = branches(own, node, keyword)
     return Change(node, keyword, severity, f"{keyword} {verb}", *sides(present, added))
+
+
+def data_paths(table: dict) -> dict[str, str]:
+    """Return the data path of each row: its path without the combinator branches.
+
+    Data doesn't record which branch it matched, so `/pet/allOf:0/name` and
+    `/pet/name` describe the same place in a document. The rows say which
+    segment is a branch, not the text, because a property may be named
+    `allOf:0`. A parent is shorter than its children, so going by length
+    finds it first. A row without a parent row, the root or the top of a
+    definition under a `#` path, keeps its own path.
+    """
+    found: dict[str, str] = {}
+    for path in sorted(table, key=len):
+        up = parent(path)
+        if path == "/" or up not in table:
+            found[path] = path
+        elif "branch of" in table[path]:
+            found[path] = found[up]
+        else:
+            found[path] = f"{'' if found[up] == '/' else found[up]}/{last(path)}"
+    return found
+
+
+def row_changes(
+    old_path: str, new_path: str, before: dict, after: dict, followed: tuple[set, set]
+) -> list[Change]:
+    """List the keyword differences between two rows, at `new_path`.
+
+    The rows are usually at the same path; a moved field compares its row in
+    the old table with its row at another path in the new one. `followed`
+    holds what `branched` returns for each table.
+    """
+    a, b = before[old_path], after[new_path]
+    found = []
+    for key in a.keys() | b.keys():
+        old_value = a.get(key, MISSING)
+        new_value = b.get(key, MISSING)
+        if old_value is MISSING or new_value is MISSING:
+            differs = True
+        else:
+            differs = canonical(old_value) != canonical(new_value)
+        if not differs:
+            continue
+        if (old_path, key) in followed[0] or (new_path, key) in followed[1]:
+            # The keyword is missing from one row only because its branches
+            # were followed there. It went from a whole value to branches or
+            # back, which is a change, not an addition. The side with
+            # branches reports those in place of a value.
+            if old_value is MISSING:
+                old_value = branches(before, old_path, key)
+            else:
+                new_value = branches(after, new_path, key)
+            found.append(Change(new_path, key, "breaking", f"{key} changed", old_value, new_value))
+        else:
+            severity, reason = classify(key, old_value, new_value)
+            found.append(Change(new_path, key, severity, reason, old_value, new_value))
+    return found
+
+
+def candidates(paths: set, table: dict, data: dict, elsewhere: set) -> dict[tuple, list[str]]:
+    """Group the topmost of `paths` that may have moved to another data path.
+
+    A candidate is outside every branch, ends in a property name, and its
+    data path has no row in the other version, which `elsewhere` holds. Its
+    key is its name and its rows, by path relative to it, so a match keeps
+    the name and everything below it.
+    """
+    members: dict[str, list[str]] = {}
+    for path in paths:
+        if not path.startswith("/"):
+            continue
+        top = path
+        while top != "/" and parent(top) in paths:
+            top = parent(top)
+        members.setdefault(top, []).append(path)
+    found: dict[tuple, list[str]] = {}
+    for top, inside in members.items():
+        name = last(top)
+        if name == "*" or special(name) or data[top] != top or top in elsewhere:
+            continue
+        rows = sorted(([path[len(top) :], table[path]] for path in inside), key=lambda row: row[0])
+        found.setdefault((name, canonical(rows)), []).append(top)
+    return found
+
+
+def moves(before: dict, after: dict, gone: set, fresh: set) -> tuple[dict, dict]:
+    """Pair removed paths with added ones that hold the same data.
+
+    Returns `(moved, relocated)`, each from old path to new path. `moved`
+    pairs paths with the same data path, such as a property that went into
+    an `allOf` branch: the data stays where it is. `relocated` pairs whole
+    subtrees with the same name and equal rows at different data paths: the
+    data has to move. A pair is made only when it is the one possible match.
+    """
+    if not gone or not fresh:
+        return {}, {}
+    old_data, new_data = data_paths(before), data_paths(after)
+
+    def by_data(paths: set, table: dict, data: dict) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for path in paths:
+            if "branch of" not in table[path]:
+                found.setdefault(data[path], []).append(path)
+        return found
+
+    old_by, new_by = by_data(gone, before, old_data), by_data(fresh, after, new_data)
+    moved = {
+        olds[0]: new_by[key][0]
+        for key, olds in old_by.items()
+        if len(olds) == 1 and len(new_by.get(key, ())) == 1
+    }
+    # A branch shares its data path with the node holding it, so it moves
+    # with that node, under the same label. Shorter paths first, so a branch
+    # inside a branch finds its parent already paired.
+    for path in sorted((path for path in gone if "branch of" in before[path]), key=len):
+        if parent(path) not in moved:
+            continue
+        to = f"{moved[parent(path)]}/{last(path)}"
+        if to in fresh and before[path]["branch of"] == after[to].get("branch of"):
+            moved[path] = to
+    old_tops = candidates(gone - moved.keys(), before, old_data, set(new_data.values()))
+    new_tops = candidates(fresh - set(moved.values()), after, new_data, set(old_data.values()))
+    relocated = {
+        olds[0]: new_tops[key][0]
+        for key, olds in old_tops.items()
+        if len(olds) == 1 and len(new_tops.get(key, ())) == 1
+    }
+    return moved, relocated
 
 
 def diff(old: dict, new: dict) -> list[Change]:
@@ -705,24 +844,44 @@ def compare(before: dict, after: dict) -> list[Change]:
         if change:
             changes[change.path, change.keyword] = change
 
+    followed = branched(before), branched(after)
+    moved, relocated = moves(before, after, gone, fresh)
+    landed = set(moved.values()) | set(relocated.values())
+    came = {to: old for old, to in moved.items()}
+    # Below a path that moved without changing its data path, each path is
+    # matched on its own. Below any other path that went or came, the
+    # topmost one speaks for the rest.
+    quiet_gone = gone - moved.keys()
+    quiet_fresh = fresh - set(moved.values())
+
     # Removed fields. When a whole object goes, only the object is reported,
     # not every field that was inside it.
     for path in gone:
-        if parent(path) in gone:
+        if path in moved:
+            to = moved[path]
+            found = row_changes(path, to, before, after, followed)
+            severity = min((c.severity for c in found), key=SEVERITIES.index, default="compatible")
+            record(Change(path, None, severity, f"{MOVED}{to}", before[path], after[to]))
+        elif path in relocated:
+            to = relocated[path]
+            record(Change(path, None, "breaking", f"{MOVED}{to}", before[path], after[to]))
+        elif parent(path) in quiet_gone:
             continue
-        if keyword := before[path].get("branch of"):
-            record(branch_change(path, keyword, before, after, added=False))
+        elif keyword := before[path].get("branch of"):
+            there = moved.get(parent(path), parent(path))
+            record(branch_change(path, keyword, before, after, False, there))
         else:
             record(Change(path, None, "breaking", "path removed", old=before[path]))
 
     # Added fields, with the same rule for whole objects.
     for path in fresh:
-        if parent(path) in fresh:
+        if path in landed or parent(path) in quiet_fresh:
             continue
         if after[path]["required"]:
             record(Change(path, None, "breaking", "required property added", new=after[path]))
         elif keyword := after[path].get("branch of"):
-            record(branch_change(path, keyword, after, before, added=True))
+            there = came.get(parent(path), parent(path))
+            record(branch_change(path, keyword, after, before, True, there))
         elif path.endswith("/*"):
             # An array that had no item schema accepted anything in it.
             record(Change(path, None, "breaking", "items added", new=after[path]))
@@ -735,31 +894,9 @@ def compare(before: dict, after: dict) -> list[Change]:
             record(Change(path, None, "warning", "optional property added", new=after[path]))
 
     # Fields present in both: compare every keyword either side has.
-    followed = branched(before) | branched(after)
     for path in before.keys() & after.keys():
-        a, b = before[path], after[path]
-        for key in a.keys() | b.keys():
-            old_value = a.get(key, MISSING)
-            new_value = b.get(key, MISSING)
-            if old_value is MISSING or new_value is MISSING:
-                differs = True
-            else:
-                differs = canonical(old_value) != canonical(new_value)
-            if not differs:
-                continue
-            if (path, key) in followed:
-                # The keyword is missing from one row only because its
-                # branches were followed there. It went from a whole value to
-                # branches or back, which is a change, not an addition. The
-                # side with branches reports those in place of a value.
-                if old_value is MISSING:
-                    old_value = branches(before, path, key)
-                else:
-                    new_value = branches(after, path, key)
-                record(Change(path, key, "breaking", f"{key} changed", old_value, new_value))
-            else:
-                severity, reason = classify(key, old_value, new_value)
-                record(Change(path, key, severity, reason, old_value, new_value))
+        for change in row_changes(path, path, before, after, followed):
+            record(change)
 
     # The loops above run over sets, whose order is not fixed. Sorting makes
     # the output the same on every run.

@@ -672,3 +672,110 @@ def test_combinator_changes_carry_their_branches() -> None:
     assert change.new == {"/allOf:0": {"required": False, "minProperties": 1, "branch of": "allOf"}}
     [change] = diff({"oneOf": [{"const": "a"}, {"const": "b"}]}, {"oneOf": [{"const": "a"}]})
     assert (change.path, change.old["const"], change.new) == ("/oneOf:b", "b", MISSING)
+
+
+def moves(old: dict, new: dict) -> list[tuple]:
+    """Run the diff and keep path, keyword, severity and reason."""
+    return [(c.path, c.keyword, c.severity, c.reason) for c in diff(old, new)]
+
+
+STRING, INTEGER = {"type": "string"}, {"type": "integer"}
+
+
+def test_properties_moved_into_all_of_are_moves() -> None:
+    """Properties that went into `allOf` branches are moves, not removals, since the data stays."""
+    old = obj(pet=obj(name=STRING, age=INTEGER))
+    new = obj(pet={"type": "object", "allOf": [obj(name=STRING), obj(age=INTEGER)]})
+    assert moves(old, new) == [
+        ("/pet", "allOf", "breaking", "allOf added"),
+        ("/pet/age", None, "compatible", "moved to /pet/allOf:1/age"),
+        ("/pet/name", None, "compatible", "moved to /pet/allOf:0/name"),
+    ]
+    change = diff(old, new)[2]
+    assert (change.old, change.new) == (
+        {"required": False, **STRING},
+        {"required": False, **STRING},
+    )
+
+
+def test_move_out_of_a_branch() -> None:
+    """A property taken out of its branch is a move, so the data isn't reported as gone."""
+    old = obj(pet={"type": "object", "allOf": [obj(name=STRING)]})
+    assert moves(old, obj(pet=obj(name=STRING))) == [
+        ("/pet", "allOf", "compatible", "allOf removed"),
+        ("/pet/allOf:0/name", None, "compatible", "moved to /pet/name"),
+    ]
+
+
+def test_move_between_branches() -> None:
+    """A property moved from one branch to another is one move."""
+    old = obj(pet={"allOf": [obj(name=STRING), obj(age=INTEGER)]})
+    new = obj(pet={"allOf": [obj(), obj(age=INTEGER, name=STRING)]})
+    assert moves(old, new) == [
+        ("/pet/allOf:0/name", None, "compatible", "moved to /pet/allOf:1/name"),
+    ]
+
+
+def test_moved_path_takes_the_most_serious_keyword_change() -> None:
+    """A moved path takes the most serious change to its row; annotations alone are annotation."""
+    old = obj(pet={"type": "object", "allOf": [obj(name=STRING)]})
+    assert moves(old, obj(pet=obj(name=INTEGER))) == [
+        ("/pet", "allOf", "compatible", "allOf removed"),
+        ("/pet/allOf:0/name", None, "breaking", "moved to /pet/name"),
+    ]
+    titled = obj(pet=obj(name={**STRING, "title": "Name"}))
+    assert moves(old, titled)[1] == ("/pet/allOf:0/name", None, "annotation", "moved to /pet/name")
+
+
+def test_each_path_of_a_subtree_moved_into_a_branch_is_a_move() -> None:
+    """Below a move with the same data path each path is matched on its own, and none is lost."""
+    old = obj(pet=obj(owner=obj(id=INTEGER)))
+    new = obj(pet={"allOf": [obj(owner=obj(id=STRING, extra={}))]})
+    assert [change for change in moves(old, new) if change[1] is None] == [
+        ("/pet/allOf:0/owner/extra", None, "warning", "optional property added"),
+        ("/pet/owner", None, "compatible", "moved to /pet/allOf:0/owner"),
+        ("/pet/owner/id", None, "breaking", "moved to /pet/allOf:0/owner/id"),
+    ]
+
+
+def test_ambiguous_moves_are_reported_as_before() -> None:
+    """With two places a path could have gone to, nothing is paired and the removal stays."""
+    old = obj(pet=obj(name=STRING))
+    new = obj(pet={"type": "object", "allOf": [obj(name=STRING), obj(name=STRING)]})
+    assert moves(old, new) == [
+        ("/pet", "allOf", "breaking", "allOf added"),
+        ("/pet/name", None, "breaking", "path removed"),
+    ]
+    hoisted = obj(a=obj(b=STRING), c=obj(b=STRING), b=STRING)
+    assert moves(hoisted, obj(a=obj(), c=obj(), b=STRING))[0][3] == "path removed"
+
+
+def test_property_named_like_a_branch_has_its_own_data_path() -> None:
+    """A property named `allOf:0` is a place in the data, so nothing moves into it."""
+    assert moves(obj(name=STRING), obj(**{"allOf:0": obj(name=STRING)})) == [
+        ("/allOf:0", None, "warning", "optional property added"),
+        ("/name", None, "breaking", "path removed"),
+    ]
+
+
+def test_move_to_another_data_path() -> None:
+    """A subtree removed at one place and added unchanged at another is one breaking move."""
+    old = obj(a=obj(b=obj(x=STRING), c=INTEGER))
+    new = obj(a=obj(c=INTEGER), b=obj(x=STRING))
+    assert moves(old, new) == [("/a/b", None, "breaking", "moved to /b")]
+    assert moves(new, old) == [("/b", None, "breaking", "moved to /a/b")]
+    # A different name or different rows are a removal and an addition.
+    assert len(moves(old, obj(a=obj(c=INTEGER), d=obj(x=STRING)))) == 2
+    assert len(moves(old, obj(a=obj(c=INTEGER), b=obj(x=INTEGER)))) == 2
+
+
+def test_branches_of_a_moved_path_are_compared_where_it_moved() -> None:
+    """A branch removed from or added to a moved path is judged against the path it moved to."""
+    old = obj(pet=obj(name={"oneOf": [STRING, INTEGER]}))
+    new = obj(pet={"allOf": [obj(name={"oneOf": [STRING]})]})
+    assert [change for change in moves(old, new) if change[0].startswith("/pet/name")] == [
+        ("/pet/name", None, "compatible", "moved to /pet/allOf:0/name"),
+        ("/pet/name/oneOf:0", None, "compatible", "moved to /pet/allOf:0/name/oneOf:0"),
+        ("/pet/name/oneOf:1", None, "breaking", "branch removed"),
+    ]
+    assert ("/pet/name/oneOf:1", None, "warning", "branch added") in moves(new, old)

@@ -96,7 +96,10 @@ def test_migration_writes_file(tmp_path: Path, capsys: pytest.CaptureFixture) ->
     old.write_text('{"properties": {"a": {}, "b": {"maxLength": 2}}}')
     new.write_text('{"properties": {"b": {"maxLength": 1}}}')
     assert main(["migration", str(old), str(new), str(out)]) == 0
-    assert capsys.readouterr().out == "2 steps: 1 drop, 0 fill, 0 recursive, 1 todo\n"
+    assert (
+        capsys.readouterr().out
+        == "2 steps: 1 drop, 0 fill, 0 move, 0 wrap, 0 unwrap, 0 recursive, 1 todo\n"
+    )
     assert "drop('/a')" in out.read_text(encoding="utf-8")
 
 

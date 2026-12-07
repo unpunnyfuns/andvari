@@ -89,6 +89,54 @@ PAIRS = {
             },
         },
     ),
+    "properties moved into allOf": (
+        {
+            "type": "object",
+            "maxProperties": 3,
+            "properties": {"id": {"type": "integer"}, "note": {"type": "string"}},
+            "allOf": [{"type": "object"}],
+        },
+        {
+            "type": "object",
+            "maxProperties": 3,
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}, "note": {"type": "string"}},
+                }
+            ],
+        },
+    ),
+    "object to array of it": (
+        {**CLOSED, "properties": {"a": {**CLOSED, "properties": {"b": {"type": "integer"}}}}},
+        {
+            **CLOSED,
+            "properties": {
+                "a": {
+                    "type": "array",
+                    "items": {**CLOSED, "properties": {"b": {"type": "integer"}}},
+                }
+            },
+        },
+    ),
+    "property hoisted one level": (
+        {
+            **CLOSED,
+            "properties": {
+                "a": {
+                    **CLOSED,
+                    "properties": {"b": {"type": "string"}, "c": {"type": "integer"}},
+                }
+            },
+        },
+        {
+            **CLOSED,
+            "properties": {
+                "a": {**CLOSED, "properties": {"c": {"type": "integer"}}},
+                "b": {"type": "string"},
+            },
+        },
+    ),
     "recursive tree": (
         {
             **CLOSED,
@@ -144,3 +192,8 @@ def test_migrated_documents_validate(old: dict, new: dict) -> None:
         assert document == before
 
     check()
+
+
+def test_properties_moved_into_all_of_need_no_steps() -> None:
+    """Data stays where it is when only its schema moved into a branch, so nothing is dropped."""
+    assert "STEPS = []\n" in scaffold(*PAIRS["properties moved into allOf"])

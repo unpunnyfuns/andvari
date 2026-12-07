@@ -14,17 +14,14 @@ import json
 import sys
 from pathlib import Path
 
-from andvari.diff import Change, SchemaError, describe, diff, fingerprint, one_line
+from andvari.diff import SEVERITIES, Change, SchemaError, describe, diff, fingerprint, one_line
 from andvari.migrate import plan, render
-
-# The order in which changes are printed and counted: most serious first.
-SEVERITIES = ("breaking", "warning", "compatible", "annotation")
 
 USAGE = "usage: andvari diff <old> <new> | andvari migration <old> <new> <out.py> [--validate]"
 
 # The helpers a migration step can start out as, in the order they are counted.
 # Steps inside a `recursive` one are not counted on their own.
-HELPERS = ("drop", "fill", "recursive", "todo")
+HELPERS = ("drop", "fill", "move", "wrap", "unwrap", "recursive", "todo")
 
 # Printed when the fingerprints differ but the comparison found nothing. That
 # happens when the only difference is in a definition that nothing refers to.
