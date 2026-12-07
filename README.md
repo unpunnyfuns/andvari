@@ -466,23 +466,74 @@ A removed path and an added path are one change, `moved to <new path>` at the ol
 - They have the same data path, and no other removed or added path has it: a property moved into, out of or between branches. Each path below a moved one is matched the same way, and a branch of a moved path moves with it when the new path has a branch with the same label.
 - They have different data paths, the same name and equal rows at and below them, outside every branch, and are the only removed and added paths that match so: a subtree moved to another level. The paths below it are part of the move.
 
-The root is `/`. A `/` in a name or pattern is written `~1` and a `~` is written `~0`, so a property named `~` is `/~0` and never shares a path with `~`. A `oneOf` or `anyOf` branch is labelled by its value of the combinator's discriminator, where [Branches](#branches) finds one, such as `/pet/oneOf:cat`. Otherwise a branch is labelled by its `const` or the value of a single-value `enum`, else by a string `title`, else by its index. A value that isn't a string is written in canonical JSON. If two labels in one list are equal, every branch in that list uses its index. An empty `patternProperties`, `prefixItems` or combinator list is not followed. Every other keyword on a node is compared as a whole value.
+The root is `/`. A `/` in a name or pattern is written `~1` and a `~` is written `~0`, so a property named `~` is `/~0` and never shares a path with `~`.
+
+A `oneOf` or `anyOf` branch is labelled by its value of the combinator's discriminator, where [Branches](#branches) finds one, such as `/pet/oneOf:cat`. Otherwise a branch is labelled by the first of these it has:
+
+1. its `const`, or the value of a single-value `enum`
+2. a string `title`
+3. its index
+
+A value that isn't a string is written in canonical JSON. If two labels in one list are equal, every branch in that list uses its index.
+
+An empty `patternProperties`, `prefixItems` or combinator list is not followed. Every other keyword on a node is compared as a whole value.
 
 ### Limits
 
-**Comparison.** `diff` compares what the schemas say; it doesn't decide which data is valid. Keywords it doesn't follow, such as `not`, `if`/`then`/`else`, `contains`, `propertyNames`, `dependentSchemas` and the list form of `items` from older drafts, are compared as whole values, so a change inside one is reported as "changed", whatever its effect. An added `oneOf` branch is rated warning, although data that now matches two branches is rejected. A change to a definition nothing references changes the fingerprint but lists no change; the command still exits 1.
+#### Comparison
 
-**Matching.** Branches without a discriminator value, `const`, single-value `enum` or `title` are matched by position, so inserting one before others reports the later ones as changed. A move is reported only where the match is unambiguous, as [Paths](#paths) describes; otherwise the old path is removed and the new one added. A renamed property is never a move, and a property that moves out of a parent removed in the same version gets the steps for a removal and an addition. Where a move is ambiguous and a branch of the new version still describes the removed path's data path, the step is a `todo`, not a `drop`.
+`diff` compares what the schemas say. It doesn't decide which data is valid.
 
-**Places a path can't name.** `~` reaches every key of an object, so a step at or below it is a `todo` when the object also declares `properties` or `patternProperties`, is a combinator branch or has branches: any of those schemas may declare keys, and a path can't say "only the other keys". `*` reaches every element, so a step at or below it is a `todo` beside `prefixItems`, which leaves `items` only the elements after the prefix, and where the array is a branch or has branches. A step at or below `~{regex}` also changes declared properties whose names the regex matches, because JSON Schema applies both schemas to them.
+Keywords that aren't followed, such as `not`, `if`/`then`/`else`, `contains`, `propertyNames`, `dependentSchemas` and the list form of `items` from older drafts, are compared as whole values. A change inside one is reported as "changed", whatever its effect.
 
-**Branches.** Data doesn't record which `oneOf` or `anyOf` branch it matched. A step inside one is a `todo` when no rule in [Branches](#branches) tells the branches apart, when the branch sits inside another `oneOf` or `anyOf` branch, when its discriminator value changes, or when a field moves into, out of or between such branches. A removed branch and a branch whose label changes look the same, so both get a `todo` inside the dispatch step of the old label. `when` raises `ValueError` on an object without the discriminator property: every branch of the old version requires it, so the document doesn't fit that version.
+An added `oneOf` branch is rated warning, although data that now matches two branches is rejected.
 
-**Recursion.** Definitions that refer to each other are compared once each, and the places that use them get one `todo`, not steps. A definition that refers only to itself is compared once on its own, and recursion nested inside it isn't planned further. Its steps become one `todo` instead of `recursive` when the path or a loop is at or inside a combinator branch or meets one of the `~` and `*` rules above, when no loop is the same in both versions, or when the definition holds a different `$ref` that refers back, a second recursion inside the first. A `$ref` that refers back from inside a keyword that isn't followed, such as `not` or the list form of `items`, gives a `todo` at the path holding that keyword, because no step can reach the levels below it.
+A change to a definition nothing references changes the fingerprint but lists no change. The command still exits 1.
 
-**Versions and checks.** A migration doesn't record which schema version a document is at, so it is only correct on documents whose schema has the fingerprint `OLD_FINGERPRINT`. It checks migrated documents against the new schema only with `--validate`, and that check doesn't assert `format`.
+#### Matching
 
-**Patterns.** Patterns are ECMA 262 regexes in JSON Schema. Migration steps and the `--validate` check match them with Python `re` in ASCII mode, so `\d`, `\w` and `\b` match ASCII only, as in ECMA. Python still differs elsewhere: `$` also matches before a final line break, `.` matches `\r`, and `\p{...}`, `(?<name>...)`, `[^]`, `\cX` and `\u{...}` don't compile. A pattern Python can't compile raises when the migration file loads.
+Branches without a discriminator value, `const`, single-value `enum` or `title` are matched by position. Inserting one before others reports the later ones as changed.
+
+A move is reported only where the match is unambiguous, as [Paths](#paths) describes. Otherwise the old path is removed and the new one added. A renamed property is never a move.
+
+#### Steps that stay `todo`
+
+andvari writes a `todo` instead of a step in these cases:
+
+| Case | Reason |
+| ---- | ------ |
+| At or below `~`, where the object also declares `properties` or `patternProperties`, is a combinator branch or has branches | `~` reaches every key, and a path can't say "only the other keys" |
+| At or below `*`, where the array also has `prefixItems`, is a branch or has branches | `items` then covers only some of the elements |
+| Inside a `oneOf` or `anyOf` branch that no rule in [Branches](#branches) tells apart | Data doesn't record which branch it matched |
+| Inside a `oneOf` or `anyOf` branch that sits inside another one | Only one level of branches is dispatched |
+| Inside a branch whose discriminator value changes | The old and new branch can't be paired |
+| A field that moves into, out of or between `oneOf` or `anyOf` branches | The step would depend on the branch |
+| A removed path whose data path a branch of the new version still describes, when the move is ambiguous | Dropping it could delete valid data |
+| A place that uses definitions referring to each other | They're compared once each, not per level |
+| A self-referencing definition whose path or loop is in a branch or meets the `~` and `*` rules, has no loop shared by both versions, or holds a second recursion | `recursive` can't repeat the steps safely |
+| A `$ref` that refers back from inside a keyword that isn't followed, such as `not` | No step can reach the levels below it |
+
+A property that moves out of a parent removed in the same version gets the steps for a removal and an addition, not a `move`.
+
+#### Steps with side effects
+
+A step at or below `~{regex}` also changes declared properties whose names the regex matches, because JSON Schema applies both schemas to them.
+
+A removed branch and a branch whose label changes look the same. Both get a `todo` inside the dispatch step of the old label.
+
+`when` raises `ValueError` on an object without the discriminator property. Every branch of the old version requires it, so the document doesn't fit that version.
+
+#### Versions and checks
+
+A migration doesn't record which schema version a document is at. It's only correct on documents whose schema has the fingerprint `OLD_FINGERPRINT`.
+
+Migrated documents are checked against the new schema only with `--validate`. The check doesn't assert `format`.
+
+#### Patterns
+
+Patterns are ECMA 262 regexes in JSON Schema. Migration steps and the `--validate` check match them with Python `re` in ASCII mode, so `\d`, `\w` and `\b` match ASCII only, as in ECMA.
+
+Python still differs elsewhere: `$` also matches before a final line break, `.` matches `\r`, and `\p{...}`, `(?<name>...)`, `[^]`, `\cX` and `\u{...}` don't compile. A pattern Python can't compile raises when the migration file loads.
 
 ## Python API
 
