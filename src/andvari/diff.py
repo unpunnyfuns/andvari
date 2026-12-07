@@ -385,7 +385,7 @@ def reachable(schema: dict) -> set[str]:
     return seen & tangles(schema).keys()
 
 
-def table(schema: dict, refs: set[str]) -> dict:
+def table(schema: dict, refs: set[str], discriminator: str | None = None) -> dict:
     """Flatten the schema, then each reference in `refs` under its own path.
 
     A mutually recursive definition stays a `$ref` wherever it is used, so
@@ -395,24 +395,25 @@ def table(schema: dict, refs: set[str]) -> dict:
     has no rows, so its definition shows as removed or added.
     """
     kept = frozenset(tangles(schema))
-    out = flatten(inline_refs(schema))
+    out = flatten(inline_refs(schema), discriminator=discriminator)
     for ref in sorted(refs):
         try:
             target = resolve(schema, ref)
         except SchemaError:
             continue
-        flatten(expand(target, schema, frozenset({"#", ref}), kept), ref, False, out)
+        expanded = expand(target, schema, frozenset({"#", ref}), kept)
+        flatten(expanded, ref, False, out, discriminator)
     return out
 
 
-def tables(old: dict, new: dict) -> tuple[dict, dict]:
+def tables(old: dict, new: dict, discriminator: str | None = None) -> tuple[dict, dict]:
     """Return the tables `compare` takes for two schemas.
 
     Each version gets the mutually recursive definitions either one uses, so
     one used in a single version is compared rather than missing.
     """
     refs = reachable(old) | reachable(new)
-    return table(old, refs), table(new, refs)
+    return table(old, refs, discriminator), table(new, refs, discriminator)
 
 
 def escape(name: str) -> str:
@@ -439,11 +440,90 @@ def last(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
 
-def branch_labels(branches: list) -> list[str]:
+def constant(node: object) -> object:
+    """Return the one value a schema or row allows by `const` or a one-value `enum`, or MISSING."""
+    if not isinstance(node, dict):
+        return MISSING
+    if "const" in node:
+        return node["const"]
+    enum = node.get("enum")
+    return enum[0] if isinstance(enum, list) and len(enum) == 1 else MISSING
+
+
+def text_label(value: object) -> str:
+    """Return a label for a value: a string as it is, anything else as canonical JSON."""
+    return value if isinstance(value, str) else canonical(value)
+
+
+def declared(node: object) -> str | None:
+    """Return the `propertyName` of an OpenAPI-style `discriminator` keyword, if there is one."""
+    found = node.get("discriminator") if isinstance(node, dict) else None
+    name = found.get("propertyName") if isinstance(found, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def pick(views: list[dict[str, tuple[object, bool]]], named: list[str | None]) -> str | None:
+    """Return the property whose fixed value tells the branches apart, or None.
+
+    Each view holds, for one branch, the properties with a fixed value as
+    `name -> (value, required)`. A property qualifies when every branch
+    requires it and fixes it, and no two values are equal as JSON. A
+    property some branch doesn't require can be missing from a document of
+    that branch, which then shows no branch at all. The names in `named`
+    are tried first, in order. Otherwise the alphabetically first wins, so
+    the choice never depends on key order. `*` is left out, because its row
+    can't be told from the items of an array.
+    """
+
+    def fits(name: str | None) -> bool:
+        if name is None or name == "*":
+            return False
+        if not all(name in view and view[name][1] for view in views):
+            return False
+        values = {canonical(view[name][0]) for view in views}
+        return len(values) == len(views)
+
+    for name in named:
+        if fits(name):
+            return name
+    shared = sorted(name for name in set.intersection(*map(set, views)) if fits(name))
+    return shared[0] if shared else None
+
+
+def schema_views(branches: list) -> list[dict[str, tuple[object, bool]]]:
+    """Return the view `pick` takes of each branch schema."""
+    views = []
+    for branch in branches:
+        node = branch if isinstance(branch, dict) else {}
+        properties = node.get("properties")
+        names = node.get("required")
+        view = {}
+        for name, child in properties.items() if isinstance(properties, dict) else ():
+            value = constant(child)
+            if value is not MISSING:
+                view[name] = (value, isinstance(names, list) and name in names)
+        views.append(view)
+    return views
+
+
+def discriminator_of(node: dict, keyword: str, discriminator: str | None = None) -> str | None:
+    """Return the property that tells the `oneOf` or `anyOf` branches of `node` apart.
+
+    An OpenAPI-style `discriminator` keyword on the node comes first, then
+    the name the caller gives, then the automatic rule of `pick`. `allOf`
+    branches all apply at once, so they have none.
+    """
+    if keyword == "allOf":
+        return None
+    return pick(schema_views(node[keyword]), [declared(node), discriminator])
+
+
+def branch_labels(branches: list, discriminator: str | None = None) -> list[str]:
     """Name each branch of a combinator: its `const`, else its `title`, else its index.
 
-    A single-value `enum` counts as a `const`, so rewriting one as the other
-    keeps the label.
+    With a `discriminator`, each branch is named by that property's value
+    instead. A single-value `enum` counts as a `const`, so rewriting one as
+    the other keeps the label.
 
     A name that stays with the branch means a third party inserting or
     reordering branches does not make every branch after it look changed.
@@ -453,10 +533,11 @@ def branch_labels(branches: list) -> list[str]:
     labels = []
     for index, branch in enumerate(branches):
         node = branch if isinstance(branch, dict) else {}
-        enum = node.get("enum")
-        if "const" in node or (isinstance(enum, list) and len(enum) == 1):
-            value = node["const"] if "const" in node else enum[0]
-            labels.append(value if isinstance(value, str) else canonical(value))
+        value = constant(node)
+        if discriminator is not None:
+            labels.append(text_label(constant(node["properties"][discriminator])))
+        elif value is not MISSING:
+            labels.append(text_label(value))
         elif isinstance(node.get("title"), str):
             labels.append(node["title"])
         else:
@@ -466,7 +547,13 @@ def branch_labels(branches: list) -> list[str]:
     return [escape(label) for label in labels]
 
 
-def flatten(node: object, path: str = "/", required: bool = False, out: dict | None = None) -> dict:
+def flatten(
+    node: object,
+    path: str = "/",
+    required: bool = False,
+    out: dict | None = None,
+    discriminator: str | None = None,
+) -> dict:
     """Turn a schema into a table of `path -> keywords set on that field`.
 
     The root is `/`, a property is `/name`, the items of an array are `/name/*`,
@@ -475,6 +562,9 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
     and an element of `prefixItems` is `/name/~[0]`. Each row carries a
     `required` flag saying whether the parent demands the field, followed by
     the field's own keywords exactly as written.
+
+    `discriminator` names the property to label `oneOf` and `anyOf` branches
+    by where every branch requires and fixes it.
     """
     out = {} if out is None else out
 
@@ -525,23 +615,27 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
         if undeclared:
             out[path]["required names"] = undeclared
 
+    def down(child: object, at: str, needed: bool = False) -> None:
+        flatten(child, at, needed, out, discriminator)
+
     prefix = "" if path == "/" else path
     for name, child in properties.items():
-        flatten(child, f"{prefix}/{escape(name)}", name in names, out)
+        down(child, f"{prefix}/{escape(name)}", name in names)
     if "items" in walked:
-        flatten(node["items"], f"{prefix}/*", False, out)
+        down(node["items"], f"{prefix}/*")
     if "additionalProperties" in walked:
-        flatten(node["additionalProperties"], f"{prefix}/~", False, out)
+        down(node["additionalProperties"], f"{prefix}/~")
     if "patternProperties" in walked:
         for pattern, child in node["patternProperties"].items():
-            flatten(child, f"{prefix}/~{{{escape(pattern)}}}", False, out)
+            down(child, f"{prefix}/~{{{escape(pattern)}}}")
     if "prefixItems" in walked:
         for index, child in enumerate(node["prefixItems"]):
-            flatten(child, f"{prefix}/~[{index}]", False, out)
+            down(child, f"{prefix}/~[{index}]")
     for key in COMBINATORS:
         if key in walked:
-            for label, branch in zip(branch_labels(node[key]), node[key], strict=True):
-                flatten(branch, f"{prefix}/{key}:{label}", False, out)
+            labels = branch_labels(node[key], discriminator_of(node, key, discriminator))
+            for label, branch in zip(labels, node[key], strict=True):
+                down(branch, f"{prefix}/{key}:{label}")
                 # Mark the row as a branch. The path alone cannot say so,
                 # because a property may be named `oneOf:cat` as well.
                 out[f"{prefix}/{key}:{label}"]["branch of"] = key
@@ -823,9 +917,38 @@ def moves(before: dict, after: dict, gone: set, fresh: set) -> tuple[dict, dict]
     return moved, relocated
 
 
-def diff(old: dict, new: dict) -> list[Change]:
-    """List every difference between two schemas, sorted by path then keyword."""
-    return compare(*tables(old, new))
+def diff(old: dict, new: dict, discriminator: str | None = None) -> list[Change]:
+    """List every difference between two schemas, sorted by path then keyword.
+
+    `discriminator` names the property to label `oneOf` and `anyOf` branches
+    by, where every branch requires and fixes it; see `discriminator_of`.
+    """
+    return compare(*tables(old, new, discriminator))
+
+
+def regroups(node: str, there: str, before: dict, after: dict, came: dict, changes: dict) -> bool:
+    """Say whether an `allOf` added at `node` only regroups what the node already said.
+
+    That is when every row inside its branches moved there unchanged or
+    with compatible changes, from the same data path, and the branch rows
+    hold no keyword the node at `there` in the old version didn't hold with
+    the same value. The data then meets the new schema as it met the old.
+    """
+    tops = set(branches(after, node, "allOf"))
+    old_row = before[there]
+    for top in tops:
+        for key, value in after[top].items():
+            if key in ("required", "branch of"):
+                continue
+            if key not in old_row or canonical(old_row[key]) != canonical(value):
+                return False
+    for path in after:
+        if path in tops or not any(path.startswith(f"{top}/") for top in tops):
+            continue
+        moved = changes.get((came.get(path), None))
+        if moved is None or moved.severity not in ("compatible", "annotation"):
+            return False
+    return True
 
 
 def compare(before: dict, after: dict) -> list[Change]:
@@ -897,6 +1020,14 @@ def compare(before: dict, after: dict) -> list[Change]:
     for path in before.keys() & after.keys():
         for change in row_changes(path, path, before, after, followed):
             record(change)
+
+    # An `allOf` that only regroups what the node already said narrows
+    # nothing. Whether it does is known once every move below it is rated.
+    for key, change in changes.items():
+        if key[1] == "allOf" and change.reason == "allOf added":
+            there = came.get(change.path, change.path)
+            if there in before and regroups(change.path, there, before, after, came, changes):
+                changes[key] = change._replace(severity="compatible")
 
     # The loops above run over sets, whose order is not fixed. Sorting makes
     # the output the same on every run.

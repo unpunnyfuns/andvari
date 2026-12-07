@@ -137,6 +137,88 @@ PAIRS = {
             },
         },
     ),
+    "discriminated union": (
+        {
+            "type": "object",
+            "properties": {
+                "pet": {
+                    "oneOf": [
+                        {
+                            **CLOSED,
+                            "required": ["kind"],
+                            "properties": {
+                                "kind": {"const": "cat"},
+                                "name": {"type": "string"},
+                                "legacy": {"type": "string"},
+                            },
+                        },
+                        {
+                            **CLOSED,
+                            "required": ["kind"],
+                            "properties": {"kind": {"const": "dog"}, "bark": {"type": "integer"}},
+                        },
+                    ]
+                }
+            },
+        },
+        {
+            "type": "object",
+            "properties": {
+                "pet": {
+                    "oneOf": [
+                        {
+                            **CLOSED,
+                            "required": ["kind"],
+                            "properties": {"kind": {"const": "cat"}, "name": {"type": "string"}},
+                        },
+                        {
+                            **CLOSED,
+                            "required": ["kind", "size"],
+                            "properties": {
+                                "kind": {"const": "dog"},
+                                "bark": {"type": "integer"},
+                                "size": {"type": "string", "default": "m"},
+                            },
+                        },
+                    ]
+                }
+            },
+        },
+    ),
+    "type dispatch": (
+        {
+            **CLOSED,
+            "properties": {
+                "value": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {
+                            **CLOSED,
+                            "properties": {"a": {"type": "integer"}, "b": {"type": "string"}},
+                        },
+                    ]
+                }
+            },
+        },
+        {
+            **CLOSED,
+            "properties": {
+                "value": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {
+                            **CLOSED,
+                            "required": ["c"],
+                            "properties": {
+                                "a": {"type": "integer"},
+                                "c": {"type": "boolean", "default": False},
+                            },
+                        },
+                    ]
+                }
+            },
+        },
+    ),
     "recursive tree": (
         {
             **CLOSED,

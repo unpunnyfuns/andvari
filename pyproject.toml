@@ -1,6 +1,6 @@
 [project]
 name = "andvari"
-version = "0.8.0"
+version = "0.9.0"
 description = "Deterministic diff of two versions of a JSON Schema, and a migration scaffold between them"
 authors = [
     { name = "unpunnyfuns", email = "unpunnyfuns@gmail.com" }

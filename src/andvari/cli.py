@@ -1,10 +1,13 @@
 """The `andvari` command.
 
-    andvari diff <old.json> <new.json>
-    andvari migration <old.json> <new.json> <out.py> [--validate]
+    andvari diff <old.json> <new.json> [--discriminator NAME]
+    andvari migration <old.json> <new.json> <out.py> [--validate] [--discriminator NAME]
 
 With `--validate`, the migration checks each migrated document against the
 new schema, which needs the `validate` extra where the migration runs.
+`--discriminator NAME` tells `oneOf` and `anyOf` branches apart by the
+property NAME wherever every branch requires it and fixes it to a value of
+its own. Options may come before, between or after the paths.
 
 Exit codes: 0 for no difference (or a file written), 1 when the two schemas
 differ, 2 when something went wrong. A CI job only needs the exit code.
@@ -17,11 +20,25 @@ from pathlib import Path
 from andvari.diff import SEVERITIES, Change, SchemaError, describe, diff, fingerprint, one_line
 from andvari.migrate import plan, render
 
-USAGE = "usage: andvari diff <old> <new> | andvari migration <old> <new> <out.py> [--validate]"
+USAGE = (
+    "usage: andvari diff <old> <new> [--discriminator NAME]"
+    " | andvari migration <old> <new> <out.py>"
+    " [--validate] [--discriminator NAME]"
+)
 
 # The helpers a migration step can start out as, in the order they are counted.
-# Steps inside a `recursive` one are not counted on their own.
-HELPERS = ("drop", "fill", "move", "wrap", "unwrap", "recursive", "todo")
+# Steps inside a `recursive` or dispatch step are not counted on their own.
+HELPERS = (
+    "drop",
+    "fill",
+    "move",
+    "wrap",
+    "unwrap",
+    "recursive",
+    "when",
+    "when_type",
+    "todo",
+)
 
 # Printed when the fingerprints differ but the comparison found nothing. That
 # happens when the only difference is in a definition that nothing refers to.
@@ -62,39 +79,59 @@ def report(old: dict, new: dict, changes: list[Change]) -> int:
     return 1
 
 
-def run_diff(args: list[str]) -> int:
-    """Handle `andvari diff <old> <new>`."""
-    if len(args) != 2:
+def parse(args: list[str], flags: tuple[str, ...], count: int) -> tuple[list[str], dict]:
+    """Split arguments into `count` paths and options, wherever the options are.
+
+    `flags` are the options without a value. `--discriminator` takes the
+    next argument as its value. Any other argument starting with `--` is
+    refused, as is a wrong number of paths.
+    """
+    paths: list[str] = []
+    options: dict = {}
+    rest = iter(args)
+    for arg in rest:
+        if arg in flags:
+            options[arg] = True
+        elif arg == "--discriminator":
+            options[arg] = next(rest, None)
+            if options[arg] is None:
+                raise SchemaError(USAGE)
+        elif arg.startswith("--"):
+            raise SchemaError(USAGE)
+        else:
+            paths.append(arg)
+    if len(paths) != count:
         raise SchemaError(USAGE)
-    old, new = load(args[0]), load(args[1])
+    return paths, options
+
+
+def run_diff(args: list[str]) -> int:
+    """Handle `andvari diff <old> <new> [--discriminator NAME]`."""
+    paths, options = parse(args, (), 2)
+    old, new = load(paths[0]), load(paths[1])
+    found = diff(old, new, options.get("--discriminator"))
     # `diff` returns changes sorted by path. Python's sort keeps that order
     # within each severity, so this only groups them by severity.
-    changes = sorted(diff(old, new), key=lambda change: SEVERITIES.index(change.severity))
+    changes = sorted(found, key=lambda change: SEVERITIES.index(change.severity))
     return report(old, new, changes)
 
 
 def run_migration(args: list[str]) -> int:
-    """Handle `andvari migration <old> <new> <out.py> [--validate]`.
-
-    The flag may come before, between or after the paths.
-    """
-    validate = "--validate" in args
-    args = [arg for arg in args if arg != "--validate"]
-    if len(args) != 3:
-        raise SchemaError(USAGE)
-    old, new = load(args[0]), load(args[1])
-    steps = plan(old, new)
-    text = render(old, new, steps, validate)
+    """Handle `andvari migration <old> <new> <out.py>` and its options."""
+    paths, options = parse(args, ("--validate",), 3)
+    old, new = load(paths[0]), load(paths[1])
+    steps = plan(old, new, options.get("--discriminator"))
+    text = render(old, new, steps, "--validate" in options)
 
     # People edit this file by hand, so writing over it would destroy their
     # work. Mode "x" refuses an existing file in the same call that creates
     # it, leaving no moment between a check and the write. A fixed newline
     # keeps the file the same byte for byte on every platform.
     try:
-        with Path(args[2]).open("x", encoding="utf-8", newline="\n") as file:
+        with Path(paths[2]).open("x", encoding="utf-8", newline="\n") as file:
             file.write(text)
     except FileExistsError:
-        raise SchemaError(f"{args[2]} exists; remove it first to write a new one") from None
+        raise SchemaError(f"{paths[2]} exists; remove it first to write a new one") from None
 
     counts = ", ".join(
         f"{sum(helper == name for helper, _, _ in steps)} {name}" for name in HELPERS

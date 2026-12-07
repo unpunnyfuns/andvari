@@ -98,7 +98,8 @@ def test_migration_writes_file(tmp_path: Path, capsys: pytest.CaptureFixture) ->
     assert main(["migration", str(old), str(new), str(out)]) == 0
     assert (
         capsys.readouterr().out
-        == "2 steps: 1 drop, 0 fill, 0 move, 0 wrap, 0 unwrap, 0 recursive, 1 todo\n"
+        == "2 steps: 1 drop, 0 fill, 0 move, 0 wrap, 0 unwrap, 0 recursive, 0 when,"
+        " 0 when_type, 1 todo\n"
     )
     assert "drop('/a')" in out.read_text(encoding="utf-8")
 
@@ -164,3 +165,48 @@ def test_migration_unknown_argument_exits_2(tmp_path: Path, capsys: pytest.Captu
     assert main(["migration", str(schema), str(schema), str(out), "--check"]) == 2
     assert capsys.readouterr().out == ""
     assert not out.exists()
+
+
+def branched(extra: dict) -> dict:
+    """Build a schema whose `oneOf` branches fix both `a` and `b`, the first with `extra`."""
+    both = ["a", "b"]
+    first = {"required": both, "properties": {"a": {"const": "x"}, "b": {"const": "cat"}, **extra}}
+    second = {"required": both, "properties": {"a": {"const": "y"}, "b": {"const": "dog"}}}
+    return {"oneOf": [first, second]}
+
+
+def test_diff_discriminator_option(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """`--discriminator` names the property branches are labelled by, before or after the paths."""
+    old, new = tmp_path / "old.json", tmp_path / "new.json"
+    old.write_text(json.dumps(branched({})))
+    new.write_text(json.dumps(branched({"c": {}})))
+    assert main(["diff", str(old), str(new)]) == 1
+    assert "warning  /oneOf:x/c" in capsys.readouterr().out
+    assert main(["diff", "--discriminator", "b", str(old), str(new)]) == 1
+    assert "warning  /oneOf:cat/c" in capsys.readouterr().out
+
+
+def test_migration_dispatch_options(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """`--discriminator` reaches the file, and the counts show dispatch steps."""
+    old, new, out = tmp_path / "old.json", tmp_path / "new.json", tmp_path / "m.py"
+    old.write_text(json.dumps(branched({"c": {}})))
+    new.write_text(json.dumps(branched({})))
+    assert main(["migration", str(old), str(new), str(out), "--discriminator", "b"]) == 0
+    assert "1 when, 0 when_type, 0 todo" in capsys.readouterr().out
+    assert "'cat'," in out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["diff", "a.json", "b.json", "--validate"],
+        ["diff", "a.json", "b.json", "--discriminator"],
+        ["diff", "a.json", "b.json", "--match-branches"],
+        ["migration", "a.json", "b.json", "m.py", "--match-branches"],
+        ["migration", "a.json", "b.json", "m.py", "--discriminator"],
+    ],
+)
+def test_bad_options_exit_2(capsys: pytest.CaptureFixture, args: list) -> None:
+    """An option the command doesn't take, or one without its value, is refused."""
+    assert main(args) == 2
+    assert capsys.readouterr().out == ""

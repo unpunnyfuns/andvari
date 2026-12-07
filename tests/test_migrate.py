@@ -26,6 +26,8 @@ from andvari.migrate import (
     scaffold,
     todo,
     unwrap,
+    when,
+    when_type,
     wrap,
 )
 
@@ -35,9 +37,9 @@ def obj(**properties: object) -> dict:
     return {"type": "object", "properties": properties}
 
 
-def calls(old: dict, new: dict) -> list[str]:
+def calls(old: dict, new: dict, **options: object) -> list[str]:
     """Return the code lines of the steps in the scaffold, without the comments."""
-    text = scaffold(old, new)
+    text = scaffold(old, new, **options)
     if "STEPS = []" in text:
         return []
     body = text[text.index("STEPS = [") : text.index("\n]")]
@@ -344,17 +346,19 @@ def test_generated_file_passes_lint(old: dict, new: dict) -> None:
         (obj(), {**obj(a={"default": 1}), "required": ["a"]}, ["fill('/a', 1),"]),
         (obj(a={"default": 1}), {**obj(a={"default": 1}), "required": ["a"]}, ["fill('/a', 1),"]),
         (obj(), {**obj(a={}), "required": ["a"]}, ["todo('/a', 'required property added'),"]),
-        # Data does not say which branch it matched, so inside a branch even
-        # a removed property or a required one with a default is a todo.
+        # A `oneOf` branch told apart by its type gets its steps relative to
+        # the node, run only on nodes of that type.
         (
             obj(p={"oneOf": [obj(a={}, b={})]}),
             obj(p={"oneOf": [obj(a={})]}),
-            ["todo('/p/oneOf:0/b', 'path removed'),"],
+            ["when_type(", "'/p',", "'object',", "drop('/b'),", "),"],
         ),
+        # Every `allOf` branch applies to the data, so its step acts at the
+        # data path.
         (
             {"allOf": [obj()]},
             {"allOf": [{**obj(a={"default": 1}), "required": ["a"]}]},
-            ["todo('/allOf:0/a', 'required property added'),"],
+            ["fill('/a', 1),"],
         ),
         # `*` is every element, not one value to drop.
         (obj(x={"items": {}}), obj(x={}), ["todo('/x/*', 'path removed'),"]),
@@ -609,7 +613,7 @@ def meta(schema: dict) -> dict:
     ("old", "new", "expected"),
     [
         # The place where the schema refers back is inside a branch, which
-        # data does not record.
+        # `recursive` doesn't follow. The first level is dispatched by type.
         (
             {
                 **obj(t={"oneOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]}),
@@ -620,7 +624,11 @@ def meta(schema: dict) -> dict:
                 "$defs": {"node": obj(kids={"items": {"$ref": "#/$defs/node"}})},
             },
             [
-                "todo('/t/oneOf:0/legacy', 'path removed'),",
+                "when_type(",
+                "'/t',",
+                "'object',",
+                "drop('/legacy'),",
+                "),",
                 UNTANGLED.format("/t/oneOf:0/kids/*"),
             ],
         ),
@@ -939,11 +947,15 @@ PET_SPLIT = obj(
 
 
 def test_properties_moved_into_all_of_are_not_dropped() -> None:
-    """Data the new schema still describes inside a branch is never dropped."""
-    assert calls(PET, PET_SPLIT) == ["todo('/pet', 'allOf added'),"]
-    assert [change.reason for change in diff(PET, PET_SPLIT)][1:] == [
-        "moved to /pet/allOf:1/age",
-        "moved to /pet/allOf:0/name",
+    """Data the new schema still describes inside a branch is never dropped.
+
+    The `allOf` only regroups what the node said, so it needs no step either.
+    """
+    assert calls(PET, PET_SPLIT) == []
+    assert [(change.severity, change.reason) for change in diff(PET, PET_SPLIT)] == [
+        ("compatible", "allOf added"),
+        ("compatible", "moved to /pet/allOf:1/age"),
+        ("compatible", "moved to /pet/allOf:0/name"),
     ]
 
 
@@ -1109,3 +1121,261 @@ def test_moving_and_wrapping_end_to_end() -> None:
     }
     with pytest.raises(ValueError, match="/tags"):
         unwrapping({"tags": ["t", "u"]})
+
+
+def test_change_inside_all_of_end_to_end() -> None:
+    """A change in an `allOf` branch gets a plain step at the data path, which runs."""
+    old = obj(pet={"allOf": [obj(name=S, legacy=S), obj(age=N)]})
+    new = obj(
+        pet={"allOf": [obj(name=S), {**obj(age=N, size={"default": 1}), "required": ["size"]}]}
+    )
+    assert calls(old, new) == ["drop('/pet/legacy'),", "fill('/pet/size', 1),"]
+    migrate = load(scaffold(old, new))["migrate"]
+    assert migrate({"pet": {"name": "a", "legacy": "b"}}) == {"pet": {"name": "a", "size": 1}}
+
+
+def test_regrouping_into_all_of_end_to_end() -> None:
+    """Properties regrouped into an `allOf` need no step, and documents pass unchanged."""
+    old = obj(pet={**obj(name=S, age=N), "additionalProperties": False})
+    new = obj(
+        pet={"type": "object", "additionalProperties": False, "allOf": [obj(name=S), obj(age=N)]}
+    )
+    assert [change.severity for change in diff(old, new)] == ["compatible"] * 3
+    assert load(scaffold(old, new))["migrate"]({"pet": {"name": "a"}}) == {"pet": {"name": "a"}}
+
+
+@pytest.mark.parametrize(
+    ("step", "before", "after"),
+    [
+        (
+            when("/p", "kind", "cat", drop("/x")),
+            {"p": {"kind": "cat", "x": 1}},
+            {"p": {"kind": "cat"}},
+        ),
+        (
+            when("/p", "kind", "cat", drop("/x")),
+            {"p": {"kind": "dog", "x": 1}},
+            {"p": {"kind": "dog", "x": 1}},
+        ),
+        (when("/p", "kind", "cat", drop("/x")), {"p": ["cat"]}, {"p": ["cat"]}),
+        # Compared as JSON: `1` is not `true`.
+        (when("/", "n", 1, fill("/m", 0)), {"n": True}, {"n": True}),
+        (when("/", "n", True, fill("/m", 0)), {"n": True}, {"n": True, "m": 0}),
+        (when("/", "n", 1, fill("/m", 0)), {"n": 1}, {"n": 1, "m": 0}),
+        # Through `*`, each element on its own.
+        (
+            when("/rows/*", "kind", "a", drop("/x")),
+            {"rows": [{"kind": "a", "x": 1}, {"kind": "b", "x": 2}]},
+            {"rows": [{"kind": "a"}, {"kind": "b", "x": 2}]},
+        ),
+        # Nested in another `when`, with paths relative to each node.
+        (
+            when("/p", "kind", "a", when("/q", "kind", "b", drop("/x"))),
+            {"p": {"kind": "a", "q": {"kind": "b", "x": 1}}},
+            {"p": {"kind": "a", "q": {"kind": "b"}}},
+        ),
+        # Nested in `recursive`, at every level.
+        (
+            recursive("/", ["/next"], when("/", "kind", "a", drop("/x"))),
+            {"kind": "a", "x": 1, "next": {"kind": "b", "x": 2, "next": {"kind": "a", "x": 3}}},
+            {"kind": "a", "next": {"kind": "b", "x": 2, "next": {"kind": "a"}}},
+        ),
+        (when_type("/v", "object", drop("/x")), {"v": {"x": 1}}, {"v": {}}),
+        (when_type("/v", "object", drop("/x")), {"v": "x"}, {"v": "x"}),
+    ],
+)
+def test_when(step: object, before: object, after: object) -> None:
+    """Dispatch steps run their steps only on the nodes of their kind."""
+    assert apply([step], before) == after
+
+
+def test_when_refuses_an_object_without_the_field() -> None:
+    """Every branch requires the field, so an object without it doesn't fit the old schema."""
+    with pytest.raises(ValueError, match="^/p: 'kind' is missing"):
+        apply([when("/p", "kind", "cat", drop("/x"))], {"p": {"x": 1}})
+
+
+@pytest.mark.parametrize(
+    ("value", "json_type", "expected"),
+    [
+        (1, "integer", True),
+        (1.0, "integer", True),
+        (1.5, "integer", False),
+        (True, "integer", False),
+        (True, "boolean", True),
+        (1, "number", True),
+        (False, "number", False),
+        (None, "null", True),
+        ("x", "string", True),
+        ([], "array", True),
+        ({}, "object", True),
+        ([], "object", False),
+    ],
+)
+def test_when_type_reads_types_as_json_schema(
+    value: object, json_type: str, expected: bool
+) -> None:
+    """A bool is no number and an integral float is an integer, as in JSON Schema."""
+    seen: list = []
+    apply([when_type("/", json_type, seen.append)], value)
+    assert bool(seen) == expected
+
+
+def test_when_type_refuses_an_unknown_type() -> None:
+    """A type name that isn't JSON's fails when the file loads."""
+    with pytest.raises(ValueError):
+        when_type("/", "float")
+
+
+def pet(*branches: dict, keyword: str = "oneOf") -> dict:
+    """Build a schema whose property `pet` has the given branches."""
+    return obj(pet={keyword: list(branches)})
+
+
+def kind(value: object, **properties: object) -> dict:
+    """Build an object branch whose required `kind` is fixed to `value`."""
+    required = ["kind", *(name for name, schema in properties.items() if "default" in schema)]
+    return {**obj(kind={"const": value}, **properties), "required": required}
+
+
+def test_discriminated_steps_are_grouped_per_branch() -> None:
+    """Every step of one branch runs inside one `when`, relative to the node."""
+    old = pet(kind("cat", a=S, b=S), kind("dog", c=S))
+    new = pet(kind("cat", d={"default": 0}), kind("dog"))
+    assert calls(old, new) == [
+        "when(",
+        "'/pet',",
+        "'kind',",
+        "'cat',",
+        "drop('/a'),",
+        "drop('/b'),",
+        "fill('/d', 0),",
+        "),",
+        "when(",
+        "'/pet',",
+        "'kind',",
+        "'dog',",
+        "drop('/c'),",
+        "),",
+    ]
+    migrate = load(scaffold(old, new))["migrate"]
+    assert migrate({"pet": {"kind": "cat", "a": 1, "c": 2}}) == {
+        "pet": {"kind": "cat", "c": 2, "d": 0}
+    }
+    assert migrate({"pet": {"kind": "dog", "a": 1, "c": 2}}) == {"pet": {"kind": "dog", "a": 1}}
+
+
+def test_removed_branch_raises_only_for_its_kind() -> None:
+    """Documents of a removed branch need a decision; the others migrate."""
+    old, new = pet(kind("cat"), kind("dog")), pet(kind("cat"))
+    assert calls(old, new) == [
+        "when(",
+        "'/pet',",
+        "'kind',",
+        "'dog',",
+        "todo('/', 'branch removed'),",
+        "),",
+    ]
+    migrate = load(scaffold(old, new))["migrate"]
+    assert migrate({"pet": {"kind": "cat"}}) == {"pet": {"kind": "cat"}}
+    with pytest.raises(NotImplementedError, match="branch removed"):
+        migrate({"pet": {"kind": "dog"}})
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        # Values that clash as labels fall back to the index, so the branch
+        # keeps its path while its value changes: documents of the old value
+        # are no longer of the new kind.
+        (
+            pet(kind("1", x=S), kind(1)),
+            pet(kind("2"), kind(2)),
+            [
+                "todo('/pet/oneOf:0/kind', 'const changed'),",
+                "todo('/pet/oneOf:0/x', 'path removed'),",
+                "todo('/pet/oneOf:1/kind', 'const changed'),",
+            ],
+        ),
+        # A fixed property some branch doesn't require can be missing from
+        # a document, which then shows no branch.
+        (
+            pet(obj(kind={"const": "cat"}, x=S), obj(kind={"const": "dog"})),
+            pet(obj(kind={"const": "cat"}), obj(kind={"const": "dog"})),
+            ["todo('/pet/oneOf:0/x', 'path removed'),"],
+        ),
+        # Nothing tells two object branches apart.
+        (
+            pet(obj(a=S, x=S), obj(b=S)),
+            pet(obj(a=S), obj(b=S)),
+            ["todo('/pet/oneOf:0/x', 'path removed'),"],
+        ),
+        # `integer` overlaps `number`, so type doesn't tell them apart.
+        (
+            pet({"type": "integer"}, {**obj(x=S), "type": "number"}),
+            pet({"type": "integer"}, {"type": "number"}),
+            ["todo('/pet/oneOf:1/x', 'path removed'),"],
+        ),
+        # A map inside a branch also covers keys the node declares itself,
+        # whose own schema may still describe the value.
+        (
+            obj(m={"allOf": [{"additionalProperties": obj(x=S)}], "properties": {"id": obj(x=S)}}),
+            obj(m={"allOf": [{"additionalProperties": obj()}], "properties": {"id": obj(x=S)}}),
+            ["todo('/m/allOf:0/~/x', 'path removed'),"],
+        ),
+        # A branch inside a branch is not dispatched.
+        (
+            pet({"type": "object", "anyOf": [obj(x=S), {"type": "string"}]}, {"type": "string"}),
+            pet({"type": "object", "anyOf": [obj(), {"type": "string"}]}, {"type": "string"}),
+            ["todo('/pet/oneOf:0/anyOf:0/x', 'path removed'),"],
+        ),
+    ],
+)
+def test_branches_left_to_a_person(old: dict, new: dict, expected: list) -> None:
+    """Where nothing in the data tells the branch, or its kind changed, the step is a `todo`."""
+    assert calls(old, new) == expected
+
+
+def test_type_dispatch_end_to_end() -> None:
+    """A string or an object: the object's steps run on objects only."""
+    old = obj(v={"oneOf": [{"type": "string"}, obj(x=S)]})
+    new = obj(v={"oneOf": [{"type": "string"}, obj()]})
+    assert calls(old, new) == ["when_type(", "'/v',", "'object',", "drop('/x'),", "),"]
+    migrate = load(scaffold(old, new))["migrate"]
+    assert migrate({"v": {"x": "a"}}) == {"v": {}}
+    assert migrate({"v": "x"}) == {"v": "x"}
+
+
+def test_discriminator_option_in_migration() -> None:
+    """A named discriminator picks the property the steps dispatch on."""
+    both = ["a", "b"]
+    old = pet(
+        {**obj(a={"const": "x"}, b={"const": "cat"}, z=S), "required": both},
+        {**obj(a={"const": "y"}, b={"const": "dog"}), "required": both},
+    )
+    new = pet(
+        {**obj(a={"const": "x"}, b={"const": "cat"}), "required": both},
+        {**obj(a={"const": "y"}, b={"const": "dog"}), "required": both},
+    )
+    assert calls(old, new)[2:4] == ["'a',", "'x',"]
+    assert calls(old, new, discriminator="b")[2:4] == ["'b',", "'cat',"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "options"),
+    [
+        (pet(kind("cat", a=S), kind("dog")), pet(kind("cat")), {"validate": True}),
+        (pet(kind("cat", a=S), kind("dog")), pet(kind("cat")), {}),
+        (obj(v={"oneOf": [S, obj(x=S)]}), obj(v={"oneOf": [S, obj()]}), {}),
+    ],
+)
+def test_dispatching_file_passes_lint(old: dict, new: dict, options: dict) -> None:
+    """A file with dispatch steps passes the same lint rules."""
+    done = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--ignore", "E501", "--stdin-filename", "m.py"],
+        input=scaffold(old, new, **options),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout

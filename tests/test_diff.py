@@ -683,11 +683,14 @@ STRING, INTEGER = {"type": "string"}, {"type": "integer"}
 
 
 def test_properties_moved_into_all_of_are_moves() -> None:
-    """Properties that went into `allOf` branches are moves, not removals, since the data stays."""
+    """Properties that went into `allOf` branches are moves, not removals, since the data stays.
+
+    The `allOf` only regroups what the node said, so adding it is compatible.
+    """
     old = obj(pet=obj(name=STRING, age=INTEGER))
     new = obj(pet={"type": "object", "allOf": [obj(name=STRING), obj(age=INTEGER)]})
     assert moves(old, new) == [
-        ("/pet", "allOf", "breaking", "allOf added"),
+        ("/pet", "allOf", "compatible", "allOf added"),
         ("/pet/age", None, "compatible", "moved to /pet/allOf:1/age"),
         ("/pet/name", None, "compatible", "moved to /pet/allOf:0/name"),
     ]
@@ -779,3 +782,88 @@ def test_branches_of_a_moved_path_are_compared_where_it_moved() -> None:
         ("/pet/name/oneOf:1", None, "breaking", "branch removed"),
     ]
     assert ("/pet/name/oneOf:1", None, "warning", "branch added") in moves(new, old)
+
+
+def test_all_of_that_adds_a_keyword_is_breaking() -> None:
+    """An `allOf` whose branch says something the node didn't is a new condition."""
+    old = obj(pet=obj(name=STRING))
+    new = obj(
+        pet={"type": "object", "allOf": [{**obj(name=STRING), "additionalProperties": False}]}
+    )
+    assert moves(old, new)[0] == ("/pet", "allOf", "breaking", "allOf added")
+
+
+def kinds(*values: object, required: bool = True, name: str = "kind") -> list:
+    """Build branches that each fix the property `name` to one of `values`."""
+    return [
+        {**obj(**{name: {"const": value}}), **({"required": [name]} if required else {})}
+        for value in values
+    ]
+
+
+def fixed(a: object, b: object, required: list) -> dict:
+    """Build an object branch that fixes `a` and `b` and requires the names in `required`."""
+    return {**obj(a={"const": a}, b={"const": b}), "required": required}
+
+
+@pytest.mark.parametrize(
+    ("schema", "paths"),
+    [
+        # A property every branch requires and fixes to a value of its own
+        # names them.
+        ({"oneOf": kinds("cat", "dog")}, ["cat", "dog"]),
+        ({"anyOf": kinds(1, True)}, ["1", "true"]),
+        # A single-value `enum` fixes it as well.
+        (
+            {
+                "oneOf": [
+                    {**obj(kind={"enum": ["cat"]}), "required": ["kind"]},
+                    {**obj(kind={"enum": ["dog"]}), "required": ["kind"]},
+                ]
+            },
+            ["cat", "dog"],
+        ),
+        # A property some branch doesn't require tells nothing apart.
+        ({"oneOf": kinds("cat", "dog", required=False)}, ["0", "1"]),
+        # Only the required one qualifies, whatever its name.
+        ({"oneOf": [fixed("x", "cat", ["b"]), fixed("y", "dog", ["b"])]}, ["cat", "dog"]),
+        # Of two required ones, the alphabetically first.
+        ({"oneOf": [fixed("x", "cat", ["b", "a"]), fixed("y", "dog", ["b", "a"])]}, ["x", "y"]),
+        # Values that repeat don't tell the branches apart.
+        ({"oneOf": [*kinds("cat"), *kinds("cat")]}, ["0", "1"]),
+        # The OpenAPI keyword names the property, ahead of the automatic rule,
+        # when every branch requires it.
+        (
+            {
+                "discriminator": {"propertyName": "b"},
+                "oneOf": [fixed("x", "cat", ["a", "b"]), fixed("y", "dog", ["a", "b"])],
+            },
+            ["cat", "dog"],
+        ),
+        (
+            {
+                "discriminator": {"propertyName": "b"},
+                "oneOf": [fixed("x", "cat", ["a"]), fixed("y", "dog", ["a"])],
+            },
+            ["x", "y"],
+        ),
+        # `allOf` branches all apply, so they keep the usual labels.
+        ({"allOf": kinds("cat", "dog")}, ["0", "1"]),
+    ],
+)
+def test_discriminator_labels(schema: dict, paths: list) -> None:
+    """Branches told apart by a property are labelled by its value, so data and path agree."""
+    keyword = next(key for key in ("oneOf", "anyOf", "allOf") if key in schema)
+    found = [path for path in flatten(schema) if path.count("/") == 1 and ":" in path]
+    assert found == [f"/{keyword}:{path}" for path in paths]
+
+
+def test_discriminator_option() -> None:
+    """A named discriminator wins where every branch requires and fixes it."""
+    branches = [fixed("x", "cat", ["a", "b"]), fixed("y", "dog", ["a", "b"])]
+    schema = obj(p={"oneOf": branches}, q={"oneOf": kinds("cat", "dog")})
+    old, new = copy.deepcopy(schema), copy.deepcopy(schema)
+    new["properties"]["p"]["oneOf"][0]["properties"]["c"] = {}
+    new["properties"]["q"]["oneOf"][0]["properties"]["c"] = {}
+    assert [change.path for change in diff(old, new, "b")] == ["/p/oneOf:cat/c", "/q/oneOf:cat/c"]
+    assert [change.path for change in diff(old, new)] == ["/p/oneOf:x/c", "/q/oneOf:cat/c"]
