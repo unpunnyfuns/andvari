@@ -53,6 +53,28 @@ def load(text: str) -> dict:
         (convert("/a/*/b", str), {"a": [{"b": 1}, {}]}, {"a": [{"b": "1"}, {}]}),
         # On an object, `*` is an ordinary key, not every value.
         (drop("/*/a"), {"*": {"a": 1}, "b": {"a": 1}}, {"*": {}, "b": {"a": 1}}),
+        # `~` is every value of an object.
+        (fill("/m/~/k", 0), {"m": {"a": {}, "b": {"k": 1}}}, {"m": {"a": {"k": 0}, "b": {"k": 1}}}),
+        (convert("/m/~", str), {"m": {"a": 1, "b": 2}}, {"m": {"a": "1", "b": "2"}}),
+        # A pattern reaches each key it matches anywhere in the key, a
+        # declared one included, since the data does not say which is which.
+        (
+            drop("/~{^x-}/v"),
+            {"x-a": {"v": 1}, "ax-": {"v": 2}, "id": {"v": 3}},
+            {"x-a": {}, "ax-": {"v": 2}, "id": {"v": 3}},
+        ),
+        (convert("/~{d}", str), {"id": 1, "x": 2}, {"id": "1", "x": 2}),
+        # `\d` is an ASCII digit, as in JSON Schema's ECMA 262 regexes, not
+        # any Unicode digit as in Python's default.
+        (convert(r"/~{^\d$}", str), {"3": 1, "٣": 2}, {"3": "1", "٣": 2}),
+        # `~[n]` is one element of a list, and nothing past its end.
+        (rename("/p/~[1]/a", "b"), {"p": [{"a": 1}, {"a": 2}]}, {"p": [{"a": 1}, {"b": 2}]}),
+        (convert("/p/~[0]", str), {"p": [1, 2]}, {"p": ["1", 2]}),
+        (convert("/p/~[5]", str), {"p": [1, 2]}, {"p": [1, 2]}),
+        # Each segment is only for its own kind of value: `~[0]` is not the
+        # key `0`, and `~` does not fan out over a list.
+        (drop("/~[0]/a"), {"0": {"a": 1}}, {"0": {"a": 1}}),
+        (drop("/~/a"), [{"a": 1}], [{"a": 1}]),
     ],
 )
 def test_helpers(step: object, before: dict, after: dict) -> None:
@@ -136,6 +158,10 @@ def test_todo_raises_naming_the_path() -> None:
         lambda: drop("/a/*"),
         lambda: fill("/a/*", 0),
         lambda: rename("/a/*", "b"),
+        lambda: drop("/m/~"),
+        lambda: fill("/m/~{x}", 0),
+        lambda: rename("/m/~[0]", "b"),
+        lambda: drop("/~[x]/a"),
         lambda: drop("a"),
         lambda: recursive("a", []),
         lambda: recursive("/", ["/"]),
@@ -309,6 +335,31 @@ def test_generated_file_passes_lint(old: dict, new: dict) -> None:
         ({"type": "string"}, {"type": "integer"}, ["todo('/', 'type changed'),"]),
         # A property merely named like a branch is a property.
         (obj(**{"oneOf:x": {}}), obj(), ["drop('/oneOf:x'),"]),
+        # Dropping every value of a map or a pattern, or one element of a
+        # tuple, which would shift the rest, is a decision.
+        (obj(m={"additionalProperties": {}}), obj(m={}), ["todo('/m/~', 'path removed'),"]),
+        ({"patternProperties": {"^x": {}}}, {}, ["todo('/~{^x}', 'path removed'),"]),
+        ({"prefixItems": [{}, {}]}, {"prefixItems": [{}]}, ["todo('/~[1]', 'path removed'),"]),
+        # In a pure map `~` reaches exactly the values it describes. Beside
+        # declared properties or patterns it would reach those too.
+        ({"additionalProperties": obj(a={})}, {"additionalProperties": obj()}, ["drop('/~/a'),"]),
+        (
+            {**obj(id={}), "additionalProperties": obj(a={})},
+            {**obj(id={}), "additionalProperties": obj()},
+            ["todo('/~/a', 'path removed'),"],
+        ),
+        (
+            {"patternProperties": {"^x": {}}, "additionalProperties": obj(a={})},
+            {"patternProperties": {"^x": {}}, "additionalProperties": obj()},
+            ["todo('/~/a', 'path removed'),"],
+        ),
+        # Beside `prefixItems`, `*` reaches the prefix as well, which the item
+        # schema does not describe.
+        (
+            {"prefixItems": [{}], "items": obj(a={})},
+            {"prefixItems": [{}], "items": obj()},
+            ["todo('/*/a', 'path removed'),"],
+        ),
         # An object that became a list of such objects: its removed field is
         # not at `/a/b` any more, so dropping it there would do nothing.
         (
@@ -567,6 +618,13 @@ def meta(schema: dict) -> dict:
             {"$ref": "#/$defs/x", "$defs": {"x": obj(p=obj(a={"$ref": "#/$defs/x"}))}},
             ["drop('/p/legacy'),", UNTANGLED.format("/p/a")],
         ),
+        # The node refers back through `~` beside declared properties, so the
+        # nested levels cannot be told apart from the declared values.
+        (
+            {**obj(name={}, legacy={}), "additionalProperties": {"$ref": "#"}},
+            {**obj(name={}), "additionalProperties": {"$ref": "#"}},
+            ["drop('/legacy'),", UNTANGLED.format("/~")],
+        ),
         # Each node holds a second structure that contains itself. Its levels
         # would need a repetition inside the repetition.
         (
@@ -648,7 +706,7 @@ def test_a_line_break_in_a_name_cannot_add_code_to_a_recursive_step() -> None:
 
 
 def test_recursion_through_a_keyword_that_is_not_followed_is_not_silent() -> None:
-    """A schema can contain itself through `additionalProperties` and similar keywords.
+    """A schema can contain itself through the list form of `items` and similar keywords.
 
     Those are compared as whole values, so no step can reach the nested
     levels. Leaving them unmigrated without a word is the worst outcome a
@@ -657,12 +715,57 @@ def test_recursion_through_a_keyword_that_is_not_followed_is_not_silent() -> Non
     """
 
     def node(extra: dict) -> dict:
-        return {"properties": {"name": {}, **extra}, "additionalProperties": {"$ref": "#"}}
+        return {"properties": {"name": {}, **extra}, "items": [{"$ref": "#"}]}
 
     steps = plan(node({"legacy": {"type": "string"}}), node({}))
     assert [helper for helper, _, _ in steps] == ["drop", "todo"]
     assert steps[1][1] == [
-        "# recursive  /  through additionalProperties",
-        "todo('/', 'recursive through additionalProperties: repeat the steps at every level'),",
+        "# recursive  /  through items",
+        "todo('/', 'recursive through items: repeat the steps at every level'),",
     ]
     assert plan(node({}), node({"note": {"type": "string"}})) == []
+
+
+def test_pure_map_migration() -> None:
+    """Steps inside a map's values reach every value, and the file runs.
+
+    A map of named entries is a common shape. With only
+    `additionalProperties` on it, `~` reaches exactly the entries, so a
+    removed field and a required one with a default get real steps.
+    """
+    old = obj(meta={"type": "object", "additionalProperties": obj(kind={}, legacy={})})
+    entry = {**obj(kind={"default": "x"}), "required": ["kind"]}
+    new = obj(meta={"type": "object", "additionalProperties": entry})
+    assert calls(old, new) == ["fill('/meta/~/kind', 'x'),", "drop('/meta/~/legacy'),"]
+    migrate = load(scaffold(old, new))["migrate"]
+    document = {"meta": {"a": {"legacy": 1}, "b": {"kind": "y"}}}
+    assert migrate(document) == {"meta": {"a": {"kind": "x"}, "b": {"kind": "y"}}}
+
+
+def test_recursion_through_a_map() -> None:
+    """A tree whose children sit in a map is migrated at every level.
+
+    The schema refers back from inside `additionalProperties`, which is
+    followed, so the repetition is a `recursive` step through `~`.
+    """
+
+    def node(**extra: object) -> dict:
+        children = {"type": "object", "additionalProperties": {"$ref": "#"}}
+        return obj(name={}, children=children, **extra)
+
+    old, new = node(legacy={}), node()
+    assert calls(old, new) == [
+        "drop('/legacy'),",
+        "recursive(",
+        "'/children/~',",
+        "['/children/~'],",
+        "drop('/legacy'),",
+        "),",
+    ]
+    document = {
+        "legacy": 1,
+        "children": {"a": {"legacy": 2, "children": {"b": {"legacy": 3, "name": "c"}}}},
+    }
+    assert load(scaffold(old, new))["migrate"](document) == {
+        "children": {"a": {"children": {"b": {"name": "c"}}}}
+    }

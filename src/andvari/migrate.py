@@ -2,11 +2,12 @@
 
 `drop`, `fill`, `rename`, `convert` and `todo` each return a step: a function
 that changes a document in place, at a path of the diff where `*` is every
-element of a list. `recursive` returns a step that runs other steps at every
-level of a structure that contains itself, such as a tree. `apply` runs steps
-on a copy of a document. `scaffold` writes a migration file made of steps for
-two versions of a schema: what is mechanical is filled in, and every decision
-is left as a `todo` that raises.
+element of a list, `~` every value of an object, `~{regex}` every value whose
+key matches, and `~[n]` one element of a list. `recursive` returns a step
+that runs other steps at every level of a structure that contains itself,
+such as a tree. `apply` runs steps on a copy of a document. `scaffold`
+writes a migration file made of steps for two versions of a schema: what is
+mechanical is filled in, and every decision is left as a `todo` that raises.
 
 Generated files import this module in whatever application holds the data,
 so it depends on the standard library and `andvari.diff` only.
@@ -14,6 +15,7 @@ so it depends on the standard library and `andvari.diff` only.
 
 import copy
 import json
+import re
 from collections.abc import Callable
 
 from andvari.diff import (
@@ -28,13 +30,21 @@ from andvari.diff import (
     fingerprint,
     flatten,
     inline_refs,
+    last,
     one_line,
     parent,
     resolve,
+    special,
     unescape,
 )
 
 Step = Callable[[object], None]
+
+# One segment of a path as `walk` follows it. A name is a string, `*`
+# included. The segments that stand for a keyword are tuples:
+# `("other",)` for `~`, `("pattern", compiled regex)` for `~{regex}`, and
+# `("index", n)` for `~[n]`.
+Segment = str | tuple
 
 # The reason given when the steps of a recursive definition cannot be
 # repeated mechanically, and a person has to write the repetition.
@@ -55,54 +65,92 @@ def migrate(document: dict) -> dict:
 '''
 
 
-def split(path: str, each: bool = False) -> tuple[list[str], str]:
-    """Split a path into the names leading to a value's parent and its own name.
+def split(path: str, each: bool = False) -> tuple[list[Segment], Segment]:
+    """Split a path into the segments leading to a value's parent and its own name.
 
     The root has no parent to change it in, so it is refused. So is a path
-    ending in `*` unless `each` allows it: deleting, filling or renaming
-    "every element" of a list has no meaning. With no data at hand there is
-    no telling a list from an object with the key `*`, so that key cannot be
-    the target either. Refusing here makes a wrong path fail when the file is
-    loaded, not halfway through migrating.
+    ending in `*`, `~`, `~{regex}` or `~[n]` unless `each` allows it:
+    deleting, filling or renaming "every element" or "every other value" has
+    no meaning, and deleting one element of a tuple would shift the rest.
+    With no data at hand there is no telling a list from an object with the
+    key `*`, so that key cannot be the target either. Refusing here makes a
+    wrong path fail when the file is loaded, not halfway through migrating.
     """
     if not path.startswith("/") or path == "/":
         raise ValueError(f"{path}: not a path to a value inside the document")
     names = route(path)
-    if names[-1] == "*" and not each:
-        raise ValueError(f"{path}: ends in `*`, which is not one value")
+    if (names[-1] == "*" or isinstance(names[-1], tuple)) and not each:
+        raise ValueError(f"{path}: ends in `{last(path)}`, which is not one value")
     return names[:-1], names[-1]
 
 
-def route(path: str) -> list[str]:
-    """Return the names that `walk` follows from a node to reach `path`.
+def segment(raw: str) -> Segment:
+    """Turn one segment of a path into what `walk` follows.
+
+    The text is read before it is unescaped: only then can `~` from the diff
+    be told apart from a property named `~`, which the diff writes as `~0`.
+    A pattern is compiled here, so that one Python cannot read fails when
+    the file is loaded. `re.ASCII` makes `\\d`, `\\w` and `\\b` match ASCII only,
+    as they do in the ECMA 262 regexes JSON Schema uses.
+    """
+    if not special(raw):
+        return unescape(raw)
+    if raw == "~":
+        return ("other",)
+    if raw.startswith("~{") and raw.endswith("}"):
+        return ("pattern", re.compile(unescape(raw[2:-1]), re.ASCII))
+    if raw.startswith("~[") and raw.endswith("]") and raw[2:-1].isdigit():
+        return ("index", int(raw[2:-1]))
+    raise ValueError(f"{raw}: not a path segment")
+
+
+def route(path: str) -> list[Segment]:
+    """Return the segments that `walk` follows from a node to reach `path`.
 
     Unlike `split` this accepts any path: `/` is the node itself and gives no
-    names, and a `*` anywhere, the end included, stays a name for `walk` to
-    fan out on.
+    segments, and a `*` or `~` anywhere, the end included, stays a segment for
+    `walk` to fan out on.
     """
     if not path.startswith("/"):
         raise ValueError(f"{path}: not a path")
     if path == "/":
         return []
-    return [unescape(segment) for segment in path[1:].split("/")]
+    return [segment(raw) for raw in path[1:].split("/")]
 
 
-def walk(document: object, names: list[str]) -> list:
+def keys(node: object, name: Segment) -> list:
+    """Return the keys or indices of `node` that the segment `name` reaches.
+
+    `*` on a list is each element. On an object it is the key `*`. `~` is
+    every key of an object, a pattern every key it matches anywhere in the
+    key, and `~[n]` the element `n` of a list if the list is long enough.
+    """
+    if isinstance(node, list):
+        if name == "*":
+            return list(range(len(node)))
+        if isinstance(name, tuple) and name[0] == "index" and name[1] < len(node):
+            return [name[1]]
+        return []
+    if not isinstance(node, dict):
+        return []
+    if isinstance(name, str):
+        return [name] if name in node else []
+    if name[0] == "other":
+        return list(node)
+    if name[0] == "pattern":
+        return [key for key in node if name[1].search(key)]
+    return []
+
+
+def walk(document: object, names: list[Segment]) -> list:
     """Return every value that following `names` from `document` reaches.
 
-    `*` on a list fans out to each element. On an object it is the key `*`.
     A missing key or a value of the wrong type ends that branch of the walk
     quietly, which is what makes every step skip incomplete data.
     """
     found = [document]
     for name in names:
-        reached = []
-        for node in found:
-            if isinstance(node, list) and name == "*":
-                reached += node
-            elif isinstance(node, dict) and name in node:
-                reached.append(node[name])
-        found = reached
+        found = [node[key] for node in found for key in keys(node, name)]
     return found
 
 
@@ -155,16 +203,15 @@ def rename(path: str, new_name: str) -> Step:
 def convert(path: str, function: Callable[[object], object]) -> Step:
     """Return a step that replaces each value at `path` with `function(value)`.
 
-    Unlike the other steps it may end in `*`, to convert each element of a list.
+    Unlike the other steps it may end in `*`, `~`, `~{regex}` or `~[n]`, to
+    convert each value that segment reaches.
     """
     names, name = split(path, each=True)
 
     def step(document: object) -> None:
         for node in walk(document, names):
-            if isinstance(node, list) and name == "*":
-                node[:] = [function(item) for item in node]
-            elif isinstance(node, dict) and name in node:
-                node[name] = function(node[name])
+            for key in keys(node, name):
+                node[key] = function(node[key])
 
     return step
 
@@ -242,6 +289,33 @@ def ancestors(path: str) -> list[str]:
     return found
 
 
+def overlapping(path: str, table: dict) -> bool:
+    """Say whether a step at `path` would also reach values another schema describes.
+
+    `~` reaches every key of an object, the declared ones included, and no
+    path can say "only the other keys". So beside `properties` or
+    `patternProperties` it is not addressable. Likewise `*` reaches every
+    element of a list, while beside `prefixItems` the item schema covers only
+    the elements after the prefix. The table shows a node's keywords by its
+    children. A child `*` counts as a property here, because a property named
+    `*` has the same path as items.
+    """
+    for at in [path, *ancestors(path)]:
+        if last(at) not in ("~", "*"):
+            continue
+        node = parent(at)
+        beside = [
+            last(other)
+            for other in table
+            if other != node and parent(other) == node and "branch of" not in table[other]
+        ]
+        if last(at) == "~" and any(name != "~" and not name.startswith("~[") for name in beside):
+            return True
+        if last(at) == "*" and any(name.startswith("~[") for name in beside):
+            return True
+    return False
+
+
 def choose(change: Change, before: dict, after: dict, reshaped: set[str]) -> tuple[str, str]:
     """Pick the helper for one breaking change and write the call to it.
 
@@ -252,14 +326,19 @@ def choose(change: Change, before: dict, after: dict, reshaped: set[str]) -> tup
     todo_call = "todo", f"todo({path}, {change.reason!r})"
 
     # The root cannot be dropped or filled, `*` is not one value, and a
-    # branch is not a place in the data. Below a field whose type changed,
+    # branch is not a place in the data. Dropping the values of `~` or a
+    # pattern would empty a map, and dropping a tuple element would shift the
+    # rest. A path through `~` or `*` that also reaches values described
+    # elsewhere would change those too. Below a field whose type changed,
     # the data may have a new shape, such as an object that became a list of
     # them, where a step at the old path would find nothing. All of these
     # need a person.
     if (
         change.path == "/"
         or change.path.endswith("/*")
+        or special(last(change.path))
         or any(change.path in table and in_branch(change.path, table) for table in (before, after))
+        or any(overlapping(change.path, table) for table in (before, after))
         or any(ancestor in reshaped for ancestor in ancestors(change.path))
     ):
         return todo_call
@@ -352,13 +431,17 @@ def repeated(
     comment = f"# {one_line(f'recursive  {path}  repeats at every level')}"
 
     # Data does not record which branch it matched, so a level reached
-    # through a branch cannot be found. A second, different reference back
-    # inside the definition is a recursion within the recursion, which this
-    # does not untangle. Either way, or with no loop at all, a person writes
-    # the repetition.
+    # through a branch cannot be found. A level reached through `~` beside
+    # declared properties, or through `*` beside `prefixItems`, cannot be
+    # told apart from values another schema describes. A second, different
+    # reference back inside the definition is a recursion within the
+    # recursion, which this does not untangle. In any of these cases, or with
+    # no loop at all, a person writes the repetition.
     if (
         any(in_branch(path, table) for table in (before, after))
         or any(in_branch(loop, table) for loop in loops for table in tables)
+        or any(overlapping(path, table) for table in (before, after))
+        or any(overlapping(loop, table) for loop in loops for table in tables)
         or not loops
         or any(
             isinstance(row.get("$ref"), str) and row["$ref"] != ref
@@ -395,8 +478,8 @@ def references(value: object) -> list[str]:
 def unreachable(old: dict, new: dict, before: dict, after: dict) -> list:
     """Return a `todo` for each recursion that runs through a keyword that is not followed.
 
-    A schema can contain itself through `additionalProperties`, `prefixItems`
-    and the like. Those are compared as whole values, so there is no path to
+    A schema can contain itself through `not`, `dependentSchemas`, the list
+    form of `items` and the like. Those are compared as whole values, so there is no path to
     the nested levels and no step can be written for them. Saying nothing
     would leave those levels unmigrated without anyone knowing, so each such
     place gets a step that raises, provided the definition has a breaking

@@ -100,6 +100,16 @@ RULES = [
     # before, and one disappearing is a removed path like any other.
     ({}, {"items": {}}, ("/*", None, "breaking")),
     ({"items": {}}, {}, ("/*", None, "breaking")),
+    # The same holds for a schema for the other properties, for a pattern and
+    # for an element of a tuple: values that were free are now constrained.
+    ({}, {"additionalProperties": {}}, ("/~", None, "breaking")),
+    ({"additionalProperties": {}}, {}, ("/~", None, "breaking")),
+    ({}, {"patternProperties": {"^x": {}}}, ("/~{^x}", None, "breaking")),
+    ({"patternProperties": {"^x": {}}}, {}, ("/~{^x}", None, "breaking")),
+    ({}, {"prefixItems": [{}]}, ("/~[0]", None, "breaking")),
+    ({"prefixItems": [{}, {}]}, {"prefixItems": [{}]}, ("/~[1]", None, "breaking")),
+    # A boolean `additionalProperties` holds no schema, so it is a keyword.
+    ({}, {"additionalProperties": False}, ("/", "additionalProperties", "breaking")),
 ]
 
 
@@ -121,6 +131,64 @@ def test_nested_property_and_items() -> None:
     ]
     old, new = {"items": {"type": "string"}}, {"items": {"type": "integer"}}
     assert found(old, new) == [("/*", "type", "breaking")]
+
+
+def test_change_inside_a_followed_keyword() -> None:
+    """A change inside a map value, a pattern or a tuple element is reported at its own path.
+
+    The keyword rules apply there as anywhere else, so a loosening is not
+    reported as breaking only because it sits inside one of these keywords.
+    """
+    old = obj(meta={"additionalProperties": obj(n={})})
+    new = obj(meta={"additionalProperties": obj(n={"maxLength": 9})})
+    assert found(old, new) == [("/meta/~/n", "maxLength", "breaking")]
+    old, new = (
+        {"patternProperties": {"^x": {"type": "integer"}}},
+        {"patternProperties": {"^x": {"type": "number"}}},
+    )
+    assert found(old, new) == [("/~{^x}", "type", "compatible")]
+    old, new = {"prefixItems": [{"enum": [1]}]}, {"prefixItems": [{"enum": [1, 2]}]}
+    assert found(old, new) == [("/~[0]", "enum", "warning")]
+
+
+def test_followed_keyword_paths() -> None:
+    """Each schema inside these keywords gets a path of its own, escaped like a name.
+
+    A pattern is a regex and may hold `/` or `~`. Unescaped, a slash would
+    read as nesting and the path would point somewhere else.
+    """
+    schema = obj(
+        meta={"additionalProperties": obj(name={})},
+        headers={"patternProperties": {"^a/b~c": obj(value={}), "^x-": {}}},
+        pair={"prefixItems": [{}, True]},
+    )
+    assert [path for path in flatten(schema) if path != "/"] == [
+        "/meta",
+        "/meta/~",
+        "/meta/~/name",
+        "/headers",
+        "/headers/~{^a~1b~0c}",
+        "/headers/~{^a~1b~0c}/value",
+        "/headers/~{^x-}",
+        "/pair",
+        "/pair/~[0]",
+        "/pair/~[1]",
+    ]
+
+
+def test_property_named_like_a_followed_keyword_is_a_property() -> None:
+    """A property named `~`, `~[0]` or `~{x}` does not share a path with the keywords.
+
+    `escape` writes its `~` as `~0`, so the two paths differ and both rows
+    survive. Otherwise flattening would refuse a valid schema.
+    """
+    schema = {
+        **obj(**{"~": {}, "~[0]": {}, "~{x}": {}}),
+        "additionalProperties": {},
+        "patternProperties": {"x": {}},
+        "prefixItems": [{}],
+    }
+    assert set(flatten(schema)) == {"/", "/~0", "/~0[0]", "/~0{x}", "/~", "/~{x}", "/~[0]"}
 
 
 def test_only_topmost_path_of_a_subtree() -> None:
@@ -217,6 +285,10 @@ def test_flatten_keeps_everything_visible() -> None:
     # A combinator that is not a non-empty list has no branches to follow.
     assert flatten({"oneOf": []}) == {"/": {"required": False, "oneOf": []}}
     assert flatten({"anyOf": {}}) == {"/": {"required": False, "anyOf": {}}}
+    # Nor does a boolean `additionalProperties`, an empty `patternProperties`
+    # or an empty `prefixItems`, so each stays on the row.
+    whole = {"additionalProperties": True, "patternProperties": {}, "prefixItems": []}
+    assert flatten(whole) == {"/": {"required": False, **whole}}
 
 
 DEFS = {"$defs": {"s": {"type": "string"}, "t": {"$ref": "#/$defs/s"}, "a/b": {"minimum": 1}}}

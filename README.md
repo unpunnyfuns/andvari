@@ -124,14 +124,14 @@ def migrate(document: dict) -> dict:
     return apply(STEPS, document)
 ```
 
-Replace each `todo` with a real step, then call `migrate(document)` on each stored document. It returns a migrated copy and leaves the input alone. The helpers live in `andvari.migrate`; each takes a diff path, where `*` is every element of a list, and does nothing where a document lacks the path:
+Replace each `todo` with a real step, then call `migrate(document)` on each stored document. It returns a migrated copy and leaves the input alone. The helpers live in `andvari.migrate`; each takes a diff path and does nothing where a document lacks the path. In a path, `*` is every element of a list, `~` every value of an object, `~{regex}` every value of an object whose key the regex matches (`re.search`), and `~[n]` element `n` of a list:
 
 | Helper                 | Effect                                                                  |
 | ---------------------- | ----------------------------------------------------------------------- |
 | `drop(path)`           | Deletes the value                                                       |
 | `fill(path, value)`    | Sets a copy of `value` where the parent object lacks the key; never overwrites |
 | `rename(path, name)`   | Moves the value to the key `name` beside it; raises if `name` is set     |
-| `convert(path, function)` | Replaces each value with `function(value)`; the path may end in `*`  |
+| `convert(path, function)` | Replaces each value with `function(value)`; the path may end in `*`, `~`, `~{regex}` or `~[n]` |
 | `todo(path, reason)`   | Raises `NotImplementedError` when the migration runs                    |
 | `recursive(path, loops, *steps)` | Runs `steps` on each node `path` reaches (`/` is the document itself), then on each node that a path in `loops` leads to from a node, at every depth; the paths in `loops` and `steps` start at a node |
 
@@ -141,6 +141,9 @@ Only breaking changes get a step. The first row that matches applies:
 | --------------------------------------------------------- | ------------------------------------------ |
 | Annotation, compatible or warning                         | none                                       |
 | At `/`, at a path ending in `/*`, or at or inside a combinator branch | `todo`                         |
+| At a path ending in `~`, `~{regex}` or `~[n]`             | `todo`                                     |
+| At or below a `~` whose object also has `properties` or `patternProperties` | `todo`                   |
+| At or below a `*` whose array also has `prefixItems`      | `todo`                                     |
 | Below a path whose `type` changed in a breaking way       | `todo`                                     |
 | Path removed                                              | `drop`                                     |
 | Required property added, or `required` became true        | `fill` with the new `default`, else `todo` |
@@ -158,7 +161,7 @@ A recursive schema keeps a `$ref` in place where it refers back into itself, suc
 | Change                                                    | Severity                                                       |
 | --------------------------------------------------------- | -------------------------------------------------------------- |
 | Path removed                                              | breaking                                                       |
-| Path added                                                | breaking if required or array items, otherwise warning         |
+| Path added                                                | breaking if required, array items, `~`, `~{regex}` or `~[n]`, otherwise warning |
 | `title`, `description`, `examples`, `$comment`, `default` | annotation                                                     |
 | `required`                                                | breaking when it becomes true, compatible when false           |
 | `type`                                                    | compatible when widened (`number` covers `integer`) or removed, otherwise breaking |
@@ -171,17 +174,22 @@ A recursive schema keeps a `$ref` in place where it refers back into itself, suc
 
 ## What is compared
 
-Local `$ref`s (`#/...`) are inlined first; a remote or unresolvable `$ref` is an error. A `$ref` with sibling keywords becomes `allOf: [target, siblings]` when a keyword the two share has different values, otherwise the siblings are merged into the target. `properties`, `items` and the branches of a non-empty `oneOf`, `anyOf` or `allOf` list are followed and each node gets a path (`/`, `/owner`, `/tags/*`, `/pet/oneOf:cat`, `/pet/oneOf:cat/name`). A branch is labelled by its `const` (a non-string value in canonical JSON), else by a string `title`, else by its index; if two labels in one list are equal, every branch in that list uses its index. Every other keyword on a node is compared as a whole value.
+Local `$ref`s (`#/...`) are inlined first; a remote or unresolvable `$ref` is an error. A `$ref` with sibling keywords becomes `allOf: [target, siblings]` when a keyword the two share has different values, otherwise the siblings are merged into the target. `properties`, `items` (an object), `additionalProperties` (an object), each pattern of a non-empty `patternProperties`, each element of a non-empty `prefixItems` list and the branches of a non-empty `oneOf`, `anyOf` or `allOf` list are followed and each node gets a path (`/`, `/owner`, `/tags/*`, `/meta/~`, `/headers/~{^x-}`, `/pair/~[0]`, `/pet/oneOf:cat`, `/pet/oneOf:cat/name`). A `/` in a pattern is written `~1` and a `~` is written `~0`, as in a property name; a property named `~` is `/~0`, so it never shares a path with `~`. A branch is labelled by its `const` (a non-string value in canonical JSON), else by a string `title`, else by its index; if two labels in one list are equal, every branch in that list uses its index. Every other keyword on a node is compared as a whole value.
 
 ## Limits
 
 - It compares what the schemas say. It does not decide which data is valid.
-- A change inside a keyword that is not followed (`not`, `if`/`then`/`else`, `prefixItems`, `additionalProperties`, ...) is reported as "changed", whatever its effect.
+- A change inside a keyword that is not followed (`not`, `if`/`then`/`else`, `contains`, `propertyNames`, `dependentSchemas`, ...) is reported as "changed", whatever its effect.
+- The list form of `items` from older drafts is not followed.
+- Patterns are ECMA 262 regexes in JSON Schema; migrations match them with Python `re` and `re.ASCII`, so `\d`, `\w` and `\b` match ASCII only, as in ECMA. Python still differs elsewhere: `$` also matches before a final line break, `.` matches `\r`, and `\p{...}`, `(?<name>...)`, `[^]`, `\cX` and `\u{...}` do not compile. A pattern Python cannot compile raises when the migration file loads.
+- A step at or below `~{regex}` also changes declared properties whose names the regex matches, because JSON Schema applies both schemas to them.
+- A step at or below `~` is `todo` when the object also declares `properties` or `patternProperties`, because a path cannot say "only the other keys".
+- A step at or below `*` is `todo` when the array also has `prefixItems`, because `items` then covers only the elements after the prefix.
 - An added `oneOf` branch is rated warning, although data that now matches two branches is rejected.
 - Branches without `const` or `title` are matched by position, so inserting one before others reports the later ones as changed.
 - Generated models can be looser than the schema, because the generator cannot express every constraint.
 - A change to a definition nothing references changes the fingerprint but lists no change; the command still exits 1.
-- A recursive definition is compared once on its own, and recursion nested inside it is not planned further. Its steps become one `todo` instead of `recursive` when the path is at or inside a combinator branch, when a loop is, when no loop is the same in both versions, or when the definition holds a different `$ref` that refers back (a second recursion inside the first). A `$ref` that refers back from inside a keyword that is not followed, such as `additionalProperties` or `prefixItems`, gives a `todo` at the path holding that keyword, because no step can reach the levels below it.
+- A recursive definition is compared once on its own, and recursion nested inside it is not planned further. Its steps become one `todo` instead of `recursive` when the path or a loop is at or inside a combinator branch, or matches one of the two `todo` rules for `~` and `*` above, when no loop is the same in both versions, or when the definition holds a different `$ref` that refers back (a second recursion inside the first). A `$ref` that refers back from inside a keyword that is not followed, such as `not` or the list form of `items`, gives a `todo` at the path holding that keyword, because no step can reach the levels below it.
 
 ## Python
 

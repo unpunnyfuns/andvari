@@ -10,10 +10,11 @@ The comparison works on what the schemas say, not on which data they accept:
    and `classify` labels each difference with a severity. `diff` runs all
    three steps on two schemas.
 
-Only `properties`, `items` and the branches of `oneOf`, `anyOf` and `allOf`
-are followed into. Everything else on a field (`not`, `if`, `pattern`, ...) is
-compared as one value: if it differs at all, that is reported, with no attempt
-to work out what the difference means.
+Only `properties`, `items`, `additionalProperties`, `patternProperties`,
+`prefixItems` and the branches of `oneOf`, `anyOf` and `allOf` are followed
+into. Everything else on a field (`not`, `if`, `pattern`, ...) is compared as
+one value: if it differs at all, that is reported, with no attempt to work out
+what the difference means.
 """
 
 import hashlib
@@ -38,6 +39,13 @@ RELAXABLE = ("required", "type", "enum", *LOWER_BOUNDS, *UPPER_BOUNDS)
 # Keywords holding a list of schemas whose branches are followed into, each
 # on a path segment of its own such as `oneOf:cat`.
 COMBINATORS = ("oneOf", "anyOf", "allOf")
+
+# Keywords for values that are not named by a property, by the start of the
+# path segment each is followed into: `~` for `additionalProperties`,
+# `~{regex}` for each pattern of `patternProperties`, `~[n]` for each element
+# of `prefixItems`. `escape` writes every `~` in a name as `~0`, so no
+# property name can produce one of these segments.
+SEGMENTS = {"~": "additionalProperties", "~{": "patternProperties", "~[": "prefixItems"}
 
 # Stands for "this keyword is not set", which is different from it being set
 # to null. `None` cannot be used because `{"const": null}` is a real schema.
@@ -174,6 +182,16 @@ def unescape(segment: str) -> str:
     return segment.replace("~1", "/").replace("~0", "~")
 
 
+def special(segment: str) -> bool:
+    """Say whether a path segment stands for one of `SEGMENTS`, not for a property."""
+    return segment[:2] in SEGMENTS
+
+
+def last(path: str) -> str:
+    """Return the final segment of a path: `/a/b` gives `b`, and `/` gives nothing."""
+    return path.rsplit("/", 1)[-1]
+
+
 def branch_labels(branches: list) -> list[str]:
     """Name each branch of a combinator: its `const`, else its `title`, else its index.
 
@@ -200,7 +218,9 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
     """Turn a schema into a table of `path -> keywords set on that field`.
 
     The root is `/`, a property is `/name`, the items of an array are `/name/*`,
-    a branch of a combinator is `/name/oneOf:label`. Each row carries a
+    a branch of a combinator is `/name/oneOf:label`. The values of other
+    properties are `/name/~`, the values of a pattern are `/name/~{regex}`,
+    and an element of `prefixItems` is `/name/~[0]`. Each row carries a
     `required` flag saying whether the parent demands the field, followed by
     the field's own keywords exactly as written.
     """
@@ -218,10 +238,19 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
         return out
 
     # The keywords that are followed into rather than stored on the row.
-    walked = {key for key in ("properties", "items") if isinstance(node.get(key), dict)}
-    # An empty or malformed combinator has no branches to follow, so it stays
-    # on the row as a whole value.
+    # A boolean `additionalProperties` holds no schema to follow, and an
+    # empty or malformed combinator, `patternProperties` or `prefixItems` has
+    # nothing in it to follow. Those stay on the row as a whole value.
+    walked = {
+        key
+        for key in ("properties", "items", "additionalProperties")
+        if isinstance(node.get(key), dict)
+    }
     walked |= {key for key in COMBINATORS if isinstance(node.get(key), list) and node[key]}
+    if isinstance(node.get("patternProperties"), dict) and node["patternProperties"]:
+        walked.add("patternProperties")
+    if isinstance(node.get("prefixItems"), list) and node["prefixItems"]:
+        walked.add("prefixItems")
     skipped = walked | {"required", "definitions", "$defs"}
     out[path] = {
         "required": required,
@@ -249,6 +278,14 @@ def flatten(node: object, path: str = "/", required: bool = False, out: dict | N
         flatten(child, f"{prefix}/{escape(name)}", name in names, out)
     if "items" in walked:
         flatten(node["items"], f"{prefix}/*", False, out)
+    if "additionalProperties" in walked:
+        flatten(node["additionalProperties"], f"{prefix}/~", False, out)
+    if "patternProperties" in walked:
+        for pattern, child in node["patternProperties"].items():
+            flatten(child, f"{prefix}/~{{{escape(pattern)}}}", False, out)
+    if "prefixItems" in walked:
+        for index, child in enumerate(node["prefixItems"]):
+            flatten(child, f"{prefix}/~[{index}]", False, out)
     for key in COMBINATORS:
         if key in walked:
             for label, branch in zip(branch_labels(node[key]), node[key], strict=True):
@@ -432,6 +469,11 @@ def compare(before: dict, after: dict) -> list[Change]:
         elif path.endswith("/*"):
             # An array that had no item schema accepted anything in it.
             record(Change(path, None, "breaking", "items added", new=after[path]))
+        elif special(last(path)):
+            # The same holds for the values of other properties, the values
+            # of a pattern and an element of a tuple.
+            keyword = SEGMENTS[last(path)[:2]]
+            record(Change(path, None, "breaking", f"{keyword} added", new=after[path]))
         else:
             record(Change(path, None, "warning", "optional property added", new=after[path]))
 
