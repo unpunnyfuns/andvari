@@ -139,3 +139,25 @@ def test_a_line_break_in_a_property_name_stays_on_one_line(
         "warning  /x\\nunchanged  -  optional property added",
         "1 changes: 0 breaking, 1 warning, 0 compatible, 0 annotation",
     ]
+
+
+@pytest.mark.parametrize("flag_first", [False, True])
+def test_migration_validate_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture, flag_first: bool
+) -> None:
+    """`--validate` writes a file that checks its output, after or before the paths."""
+    schema, out = tmp_path / "s.json", tmp_path / "m.py"
+    schema.write_text('{"type": "object"}')
+    paths = [str(schema), str(schema), str(out)]
+    args = ["--validate", *paths] if flag_first else [*paths, "--validate"]
+    assert main(["migration", *args]) == 0
+    assert "CHECK(migrated)" in out.read_text(encoding="utf-8")
+
+
+def test_migration_unknown_argument_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """An argument the command doesn't know is refused, and no file is written."""
+    schema, out = tmp_path / "s.json", tmp_path / "m.py"
+    schema.write_text("{}")
+    assert main(["migration", str(schema), str(schema), str(out), "--check"]) == 2
+    assert capsys.readouterr().out == ""
+    assert not out.exists()

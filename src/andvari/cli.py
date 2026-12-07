@@ -1,7 +1,10 @@
 """The `andvari` command.
 
     andvari diff <old.json> <new.json>
-    andvari migration <old.json> <new.json> <out.py>
+    andvari migration <old.json> <new.json> <out.py> [--validate]
+
+With `--validate`, the migration checks each migrated document against the
+new schema, which needs the `validate` extra where the migration runs.
 
 Exit codes: 0 for no difference (or a file written), 1 when the two schemas
 differ, 2 when something went wrong. A CI job only needs the exit code.
@@ -17,7 +20,7 @@ from andvari.migrate import plan, render
 # The order in which changes are printed and counted: most serious first.
 SEVERITIES = ("breaking", "warning", "compatible", "annotation")
 
-USAGE = "usage: andvari diff <old> <new> | andvari migration <old> <new> <out.py>"
+USAGE = "usage: andvari diff <old> <new> | andvari migration <old> <new> <out.py> [--validate]"
 
 # The helpers a migration step can start out as, in the order they are counted.
 # Steps inside a `recursive` one are not counted on their own.
@@ -74,12 +77,17 @@ def run_diff(args: list[str]) -> int:
 
 
 def run_migration(args: list[str]) -> int:
-    """Handle `andvari migration <old> <new> <out.py>`."""
+    """Handle `andvari migration <old> <new> <out.py> [--validate]`.
+
+    The flag may come before, between or after the paths.
+    """
+    validate = "--validate" in args
+    args = [arg for arg in args if arg != "--validate"]
     if len(args) != 3:
         raise SchemaError(USAGE)
     old, new = load(args[0]), load(args[1])
     steps = plan(old, new)
-    text = render(old, new, steps)
+    text = render(old, new, steps, validate)
 
     # People edit this file by hand, so writing over it would destroy their
     # work. Mode "x" refuses an existing file in the same call that creates

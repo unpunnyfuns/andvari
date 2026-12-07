@@ -8,6 +8,7 @@ and, above all, no edit to a schema may pass unnoticed.
 
 import copy
 import hashlib
+import time
 
 import pytest
 
@@ -69,10 +70,37 @@ RULES = [
     # A bound that is not a number (older drafts used a boolean here) is not
     # understood, so it must never be waved through as a loosening.
     ({"exclusiveMinimum": True}, {"exclusiveMinimum": 0}, ("/", "exclusiveMinimum", "breaking")),
-    # Keywords without a rule are breaking in every direction, removal
-    # included. The tool does not know what they mean, so a person must look.
+    # Any keyword that is not a validation keyword is an annotation, whoever
+    # defined it.
+    ({}, {"x-foo": 1}, ("/", "x-foo", "annotation")),
+    ({"deprecated": False}, {"deprecated": True}, ("/", "deprecated", "annotation")),
+    ({"readOnly": True}, {}, ("/", "readOnly", "annotation")),
+    # A validation keyword without a rule of its own is breaking when added
+    # or changed, since the tool does not know what the change means. Removing
+    # one only takes a constraint away, because constraints are conjunctive.
     ({}, {"pattern": "a"}, ("/", "pattern", "breaking")),
-    ({"pattern": "a"}, {}, ("/", "pattern", "breaking")),
+    ({"pattern": "a"}, {"pattern": "b"}, ("/", "pattern", "breaking")),
+    ({"pattern": "a"}, {}, ("/", "pattern", "compatible")),
+    ({}, {"multipleOf": 2}, ("/", "multipleOf", "breaking")),
+    ({"multipleOf": 2}, {}, ("/", "multipleOf", "compatible")),
+    ({"format": "email"}, {}, ("/", "format", "compatible")),
+    ({}, {"format": "email"}, ("/", "format", "breaking")),
+    # Some removals widen what another keyword applies to: `additionalProperties`
+    # or `items` then cover more, and `minContains` falls back to 1. A new
+    # `$schema` changes the dialect, in every direction.
+    ({"properties": []}, {}, ("/", "properties", "breaking")),
+    ({"patternProperties": {}}, {}, ("/", "patternProperties", "breaking")),
+    ({"prefixItems": []}, {}, ("/", "prefixItems", "breaking")),
+    ({"minContains": 0}, {}, ("/", "minContains", "breaking")),
+    ({"$schema": "a"}, {}, ("/", "$schema", "breaking")),
+    ({}, {"$schema": "a"}, ("/", "$schema", "breaking")),
+    ({"$schema": "a"}, {"$schema": "b"}, ("/", "$schema", "breaking")),
+    # Required names that no property declares: dropping names loosens,
+    # demanding a new one does not.
+    ({"required": ["a"]}, {}, ("/", "required names", "compatible")),
+    ({}, {"required": ["a"]}, ("/", "required names", "breaking")),
+    ({"required": ["a", "b"]}, {"required": ["a"]}, ("/", "required names", "compatible")),
+    ({"required": ["a"]}, {"required": ["b"]}, ("/", "required names", "breaking")),
     # A `oneOf` or `anyOf` branch is an alternative: a new one accepts more
     # but is a new shape to handle, like a new enum value, and a lost one
     # rejects data that matched it. An `allOf` branch is a condition, so the
@@ -90,7 +118,7 @@ RULES = [
     # branches or back is still exactly one change.
     ({"oneOf": []}, {"oneOf": [{}]}, ("/", "oneOf", "breaking")),
     ({"anyOf": [{}]}, {"anyOf": []}, ("/", "anyOf", "breaking")),
-    ({"oneOf": []}, {}, ("/", "oneOf", "breaking")),
+    ({"oneOf": []}, {}, ("/", "oneOf", "compatible")),
     # Whole fields: a new required field and a removed field block, a new
     # optional field only warns.
     (obj(), {**obj(a={}), "required": ["a"]}, ("/a", None, "breaking")),
@@ -229,6 +257,8 @@ def test_change_inside_a_branch() -> None:
         # including a clash between a name and another branch's index.
         ([{"const": "x"}, {"title": "x"}], ["0", "1"]),
         ([{}, {"const": "0"}], ["0", "1"]),
+        # A single-value `enum` is a `const` by another spelling.
+        ([{"enum": ["cat"]}, {"enum": [1]}, {"enum": [1, 2]}], ["cat", "1", "2"]),
     ],
 )
 def test_branch_labels(branches: list, paths: list) -> None:
@@ -362,7 +392,135 @@ def test_cycle_terminates() -> None:
     assert inline_refs(schema) == obj(root=node)
 
 
-@pytest.mark.parametrize("ref", ["other.json#/a", "#/$defs/missing", "#anchor"])
+def test_self_recursion_has_no_definition_rows() -> None:
+    """A definition that only contains itself is still inlined at each use.
+
+    Only definitions that refer to each other are compared under a `#` path.
+    A tree keeps its rows at the places that use it, as before.
+    """
+    node = obj(name={}, next={"$ref": "#/$defs/node"})
+    old = {**obj(root={"$ref": "#/$defs/node"}), "$defs": {"node": node}}
+    new = copy.deepcopy(old)
+    del new["$defs"]["node"]["properties"]["name"]
+    assert found(old, new) == [("/root/name", None, "breaking")]
+
+
+def web(count: int) -> dict:
+    """Build `count` definitions that each refer to every one of them, used at `/x`."""
+    names = [f"d{index}" for index in range(count)]
+    definition = obj(**{name: {"$ref": f"#/$defs/{name}"} for name in names})
+    return {**obj(x={"$ref": "#/$defs/d0"}), "$defs": {name: definition for name in names}}
+
+
+def test_mutual_recursion_is_compared_once_per_definition() -> None:
+    """Definitions that all refer to each other are compared quickly, each change once.
+
+    Inlining them would unroll every order of the cycle, which took minutes
+    on eight definitions. They stay a `$ref`, so a change inside one is one
+    row of that definition, not one per place it is reached.
+    """
+    old = web(8)
+    new = copy.deepcopy(old)
+    new["$defs"]["d3"] = obj(**old["$defs"]["d3"]["properties"], extra={"type": "string"})
+    start = time.perf_counter()
+    assert found(old, new) == [("#/$defs/d3/extra", None, "warning")]
+    assert time.perf_counter() - start < 2
+
+
+def pair(**extra: object) -> dict:
+    """Build definitions `a` and `b` that refer to each other, both used at `/x` and `/y`."""
+    a = obj(b={"$ref": "#/$defs/b"}, **extra)
+    b = obj(a={"$ref": "#/$defs/a"})
+    return {**obj(x={"$ref": "#/$defs/a"}, y={"$ref": "#/$defs/a"}), "$defs": {"a": a, "b": b}}
+
+
+def test_change_in_a_cycle_reports_once_not_per_use() -> None:
+    """A change inside a cycle used in two places is one change at the definition."""
+    assert found(pair(), pair(n={"type": "string"})) == [("#/$defs/a/n", None, "warning")]
+
+
+def test_pointing_to_another_definition_is_a_ref_change() -> None:
+    """A place that refers to a different definition of a cycle has its `$ref` changed."""
+    new = pair()
+    new["properties"]["y"] = {"$ref": "#/$defs/b"}
+    assert found(pair(), new) == [("/y", "$ref", "breaking")]
+
+
+def test_cycle_removed_reports_each_definition_removed() -> None:
+    """A cycle of definitions gone from the new version shows as removed at its `#` paths."""
+    new = obj(x={"type": "string"}, y={"type": "string"})
+    assert ("#/$defs/a", None, "breaking") in found(pair(), new)
+    assert ("#/$defs/b", None, "breaking") in found(pair(), new)
+
+
+def test_single_value_enum_branch_keeps_its_const_label() -> None:
+    """Rewriting `{"enum": ["x"]}` as `{"const": "x"}` does not move the branch.
+
+    Both say the same thing, so a third party switching spelling must not
+    look like a branch removed and another added.
+    """
+    old = {"oneOf": [{"enum": ["x"]}, {"enum": [{"a": 1}]}]}
+    new = {"oneOf": [{"const": "x"}, {"const": {"a": 1}}]}
+    changes = diff(old, new)
+    assert {c.path for c in changes} == {"/oneOf:x", '/oneOf:{"a":1}'}
+    assert all(c.keyword in ("enum", "const") for c in changes)
+
+
+def test_property_named_like_a_data_keyword_is_expanded() -> None:
+    """A property called `default` or `enum` holds a schema, and its `$ref` is followed.
+
+    Only the values of the data keywords are data. Skipping a property by its
+    name would hide a change inside the definition it refers to, and let a
+    broken reference there pass.
+    """
+    defs = {"definitions": {"d": {"type": "string"}}}
+    old = {**obj(default={"$ref": "#/definitions/d"}), **defs}
+    assert inline_refs(old) == obj(default={"type": "string"})
+    new = {**old, "definitions": {"d": {"type": "integer"}}}
+    assert found(old, new) == [("/default", "type", "breaking")]
+    with pytest.raises(SchemaError):
+        inline_refs(obj(enum={"$ref": "#/definitions/missing"}))
+
+
+@pytest.mark.parametrize(
+    ("ref", "expected"),
+    [
+        # A pointer may run through an array by index.
+        ("#/definitions/d/anyOf/0", {"type": "string"}),
+        ("#/definitions/d/items/1", {"minimum": 1}),
+        # The fragment is percent-encoded, decoded before `~` escapes.
+        ("#/definitions/a%3Ab", {"type": "null"}),
+        ("#/definitions/c%25d", {"type": "boolean"}),
+        ("#/definitions/e~1f%7E0", {"maxLength": 1}),
+    ],
+)
+def test_pointer_forms(ref: str, expected: dict) -> None:
+    """References follow RFC 6901 as written in a URI fragment.
+
+    Real schemas point into lists and percent-encode names. Refusing those
+    would make a valid schema impossible to compare.
+    """
+    definitions = {
+        "d": {"anyOf": [{"type": "string"}], "items": [{}, {"minimum": 1}]},
+        "a:b": {"type": "null"},
+        "c%d": {"type": "boolean"},
+        "e/f~": {"maxLength": 1},
+    }
+    assert inline_refs({"$ref": ref, "definitions": definitions}) == expected
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "other.json#/a",
+        "#/$defs/missing",
+        "#anchor",
+        "#/$defs/list/01",
+        "#/$defs/list/2",
+        "#/$defs/list/-",
+        "#/$defs/list/x",
+    ],
+)
 def test_remote_and_unresolvable_refs_raise(ref: str) -> None:
     """A reference that cannot be followed is an error, not something to skip.
 
@@ -370,7 +528,7 @@ def test_remote_and_unresolvable_refs_raise(ref: str) -> None:
     reporting a clean result.
     """
     with pytest.raises(SchemaError):
-        inline_refs({"$ref": ref, "$defs": {}})
+        inline_refs({"$ref": ref, "$defs": {"list": [{}, {}]}})
 
 
 def test_fingerprint_ignores_key_order_and_whitespace() -> None:

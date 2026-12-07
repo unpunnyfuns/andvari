@@ -9,10 +9,22 @@ text, because the text is what a person edits and commits.
 import subprocess
 import sys
 
+import jsonschema
 import pytest
 
-from andvari import fingerprint
-from andvari.migrate import apply, convert, drop, fill, plan, recursive, rename, scaffold, todo
+from andvari import diff, fingerprint
+from andvari.migrate import (
+    apply,
+    convert,
+    drop,
+    fill,
+    plan,
+    recursive,
+    references,
+    rename,
+    scaffold,
+    todo,
+)
 
 
 def obj(**properties: object) -> dict:
@@ -220,8 +232,8 @@ def test_scaffold_text() -> None:
 
 from andvari.migrate import apply, drop, fill, todo
 
-OLD = '{fingerprint(OLD)}'
-NEW = '{fingerprint(NEW)}'
+OLD_FINGERPRINT = '{fingerprint(OLD)}'
+NEW_FINGERPRINT = '{fingerprint(NEW)}'
 
 STEPS = [
     # breaking  /gone  -  path removed
@@ -238,7 +250,7 @@ STEPS = [
 
 
 def migrate(document: dict) -> dict:
-    """Return a copy of `document` moved from schema OLD to schema NEW."""
+    """Return a copy of `document` moved from schema OLD_FINGERPRINT to NEW_FINGERPRINT."""
     return apply(STEPS, document)
 '''
     assert scaffold(OLD, NEW) == expected
@@ -488,8 +500,8 @@ def test_tree_scaffold() -> None:
 
 from andvari.migrate import apply, drop, recursive
 
-OLD = '{fingerprint(TREE)}'
-NEW = '{fingerprint(TREE_NEW)}'
+OLD_FINGERPRINT = '{fingerprint(TREE)}'
+NEW_FINGERPRINT = '{fingerprint(TREE_NEW)}'
 
 STEPS = [
     # breaking  /legacy  -  path removed
@@ -507,7 +519,7 @@ STEPS = [
 
 
 def migrate(document: dict) -> dict:
-    """Return a copy of `document` moved from schema OLD to schema NEW."""
+    """Return a copy of `document` moved from schema OLD_FINGERPRINT to NEW_FINGERPRINT."""
     return apply(STEPS, document)
 '''
     text = scaffold(TREE, TREE_NEW)
@@ -674,19 +686,54 @@ def mutual(*extra: str) -> dict:
 def test_mutually_recursive_definitions() -> None:
     """Definitions that refer to each other end in a finite, fixed file.
 
-    Each place that refers back is looked at once and not followed further,
-    so the planning cannot run forever. The nesting of one recursion inside
-    the other is left to a person, and the result does not depend on key
-    order.
+    The definitions stay a `$ref` and are compared once each, so the place
+    that enters the cycle gets one `todo` and the definitions' own rows get
+    no step. The result does not depend on key order.
     """
     old, new = mutual("gone"), mutual()
-    assert calls(old, new) == [
-        "drop('/x/gone'),",
-        UNTANGLED.format("/x/b/a"),
-        UNTANGLED.format("/x/b/self"),
-        UNTANGLED.format("/x/self"),
-    ]
+    assert calls(old, new) == [TANGLED.format("/x", "#/$defs/a")]
     assert scaffold(reordered(old), reordered(new)) == scaffold(old, new)
+
+
+TANGLED = "todo({!r}, 'mutually recursive: {}: repeat the steps at every level'),"
+
+
+def test_cycle_without_a_breaking_change_gets_no_step() -> None:
+    """A cycle of definitions that only gained an optional field needs nothing done.
+
+    An empty `todo` would stop a migration that has nothing to do.
+    """
+    old, new = mutual(), mutual()
+    new["$defs"]["b"]["properties"]["note"] = {}
+    assert diff(old, new)
+    assert plan(old, new) == []
+
+
+def test_each_place_entering_a_cycle_gets_one_todo() -> None:
+    """Two places that use the cycle each get one `todo`, and no step names a `#` path.
+
+    The `#` rows are definitions, not places in a document, so a step there
+    could never find anything.
+    """
+    old, new = mutual("gone"), mutual()
+    for schema in (old, new):
+        schema["properties"]["y"] = {"$ref": "#/$defs/b"}
+    steps = plan(old, new)
+    assert all("'#" not in line for _, lines, _ in steps for line in lines)
+    assert calls(old, new) == [
+        TANGLED.format("/x", "#/$defs/a"),
+        TANGLED.format("/y", "#/$defs/b"),
+    ]
+
+
+def test_reference_under_a_property_named_default_is_found() -> None:
+    """A `$ref` under a property called `default` is a reference, not data.
+
+    Only the value of the keyword `default` is data. Skipping the property
+    would leave a recursion through it unmigrated without a word.
+    """
+    assert references({"properties": {"default": {"$ref": "#"}}}) == ["#"]
+    assert references({"default": {"$ref": "#"}}) == []
 
 
 def test_a_line_break_in_a_name_cannot_add_code_to_a_recursive_step() -> None:
@@ -769,3 +816,98 @@ def test_recursion_through_a_map() -> None:
     assert load(scaffold(old, new))["migrate"](document) == {
         "children": {"a": {"children": {"b": {"name": "c"}}}}
     }
+
+
+def test_validating_file_checks_the_migrated_copy() -> None:
+    """With `validate`, a migrated document that breaks the new schema raises.
+
+    The check is what the flag is for: valid results come back, and an
+    invalid one cannot be stored by mistake. The input stays untouched.
+    """
+    old = obj(gone={}, owner={"type": "string"})
+    new = {**obj(owner={"type": "string", "default": "nobody"}), "required": ["owner"]}
+    migrate = load(scaffold(old, new, validate=True))["migrate"]
+    document = {"gone": 1}
+    assert migrate(document) == {"owner": "nobody"}
+    assert document == {"gone": 1}
+    with pytest.raises(jsonschema.ValidationError):
+        migrate({"owner": 5})
+
+
+def test_validating_file_reads_patterns_the_ecma_way() -> None:
+    """In the check, `\\w` is ASCII as in JSON Schema, so `blåbær` fails `^\\w+$`.
+
+    Python's default would accept it, and the check would pass a document
+    the publisher's own validator rejects. Keys under a pattern and the
+    data in `enum` are covered too, and `enum` values are left as written.
+    """
+    new = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "pattern": "^\\w+$"},
+            "tag": {"enum": ["(?a)x"]},
+        },
+        "patternProperties": {"^\\w+_x$": {"type": "integer"}},
+    }
+    migrate = load(scaffold({**new, "title": "old"}, new, validate=True))["migrate"]
+    assert migrate({"name": "blabar", "tag": "(?a)x", "ab_x": 1}) == {
+        "name": "blabar",
+        "tag": "(?a)x",
+        "ab_x": 1,
+    }
+    assert migrate({"blåbær_x": "not checked"})["blåbær_x"] == "not checked"
+    with pytest.raises(jsonschema.ValidationError):
+        migrate({"name": "blåbær"})
+
+
+def test_validating_file_refuses_an_edited_schema() -> None:
+    """Editing the embedded schema makes the file fail when it is loaded.
+
+    The schema has to stay the one NEW_FINGERPRINT names, or the check would
+    pass documents against a schema nobody published.
+    """
+    text = scaffold(OLD, NEW, validate=True)
+    edited = text.replace('"maxLength": 100', '"maxLength": 101')
+    assert edited != text
+    with pytest.raises(ValueError, match="fingerprint"):
+        load(edited)
+
+
+def test_validating_file_without_jsonschema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without jsonschema the file fails when loaded and says what to install."""
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+    with pytest.raises(ImportError, match=r"andvari\[validate\]"):
+        load(scaffold(OLD, NEW, validate=True))
+
+
+def test_validating_file_cannot_be_broken_into_by_the_schema() -> None:
+    """Text in the schema stays data and comes back exactly.
+
+    Triple quotes, quotes, backslashes and a line break could end a string
+    literal and add code if the schema were pasted into the file as it is.
+    """
+    nasty = "'''\"\"\" \\ \n x = 1 # ''' \\'"
+    new = {"description": nasty, "properties": {nasty: {"const": nasty}}}
+    namespace = load(scaffold({}, new, validate=True))
+    assert namespace["NEW_SCHEMA"] == new
+    assert fingerprint(namespace["NEW_SCHEMA"]) == namespace["NEW_FINGERPRINT"]
+    assert "x" not in namespace
+
+
+def test_validating_file_ignores_key_order() -> None:
+    """The embedded schema is written the same whatever the input's key order."""
+    text = scaffold(OLD, NEW, validate=True)
+    assert scaffold(reordered(OLD), reordered(NEW), validate=True) == text
+    assert scaffold(OLD, NEW, validate=True) == text
+
+
+def test_validating_file_passes_lint() -> None:
+    """The validating file passes the same lint rules as the plain one."""
+    done = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--ignore", "E501", "--stdin-filename", "m.py"],
+        input=scaffold(OLD, NEW, validate=True),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout

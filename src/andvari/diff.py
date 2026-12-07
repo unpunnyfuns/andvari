@@ -4,6 +4,8 @@ The comparison works on what the schemas say, not on which data they accept:
 
 1. `inline_refs` replaces every local `$ref` with the thing it points at, so a
    change inside a shared definition shows up at each place that uses it.
+   Definitions that refer to each other stay as `$ref` and are compared
+   once each, under a path that starts with the reference.
 2. `flatten` turns the schema into a flat table: one row per field, keyed by a
    path such as `/address/street`, holding the keywords set on that field.
 3. `compare` goes through the two tables row by row and keyword by keyword,
@@ -19,22 +21,96 @@ what the difference means.
 
 import hashlib
 import json
+import re
 from typing import NamedTuple
+from urllib.parse import unquote
 
 # Keywords whose values are plain data, not schemas. A `{"$ref": ...}` object
 # found inside one of these is somebody's example or default, not a reference.
 DATA = ("enum", "const", "default", "examples")
 
-# Keywords that describe a field without constraining its value.
-ANNOTATIONS = ("title", "description", "examples", "$comment", "default")
+# Keywords whose value is a map from a name to a schema. The keys of such a
+# map are names chosen by the schema author, so a property may be called
+# `default` or `enum` and still hold a schema with references in it.
+NAME_MAPS = (
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+)
+
+# Keywords that affect which data is valid, in any draft from 4 to 2020-12,
+# and the keys `flatten` itself puts on a row. Every other keyword
+# (`title`, `deprecated`, `readOnly`, `$id`, `x-...`, editor hints, ...)
+# describes a field without constraining its value, so is an annotation.
+VALIDATION = frozenset(
+    {
+        "$ref",
+        "$dynamicRef",
+        "$recursiveRef",
+        "$schema",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+        "dependencies",
+        "prefixItems",
+        "items",
+        "additionalItems",
+        "contains",
+        "properties",
+        "patternProperties",
+        "additionalProperties",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "type",
+        "enum",
+        "const",
+        "multipleOf",
+        "maximum",
+        "exclusiveMaximum",
+        "minimum",
+        "exclusiveMinimum",
+        "maxLength",
+        "minLength",
+        "pattern",
+        "maxItems",
+        "minItems",
+        "uniqueItems",
+        "maxContains",
+        "minContains",
+        "maxProperties",
+        "minProperties",
+        "required",
+        "dependentRequired",
+        "format",
+        "required names",
+        "schema",
+        "branch of",
+    }
+)
+
+# Keywords whose removal can narrow a schema, although constraints are
+# conjunctive. Without `properties`, `patternProperties` or `prefixItems`,
+# `additionalProperties` or `items` applies to more of the data. Without
+# `minContains` its default of 1 applies. Without `$schema` the dialect changes.
+NARROWING_REMOVALS = ("properties", "patternProperties", "prefixItems", "minContains", "$schema")
 
 LOWER_BOUNDS = ("minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties")
 UPPER_BOUNDS = ("maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties")
 
-# The only keywords for which the direction of a change is judged. For these a
-# change can be a loosening (accepts more than before) and therefore harmless.
-# A change to any other keyword is always reported as breaking.
-RELAXABLE = ("required", "type", "enum", *LOWER_BOUNDS, *UPPER_BOUNDS)
+# The only keywords for which the direction of a change to a value is judged.
+# For these a change can be a loosening (accepts more than before) and
+# therefore harmless. A change to the value of any other validation keyword is
+# always reported as breaking.
+RELAXABLE = ("required", "required names", "type", "enum", *LOWER_BOUNDS, *UPPER_BOUNDS)
 
 # Keywords holding a list of schemas whose branches are followed into, each
 # on a path segment of its own such as `oneOf:cat`.
@@ -46,6 +122,9 @@ COMBINATORS = ("oneOf", "anyOf", "allOf")
 # of `prefixItems`. `escape` writes every `~` in a name as `~0`, so no
 # property name can produce one of these segments.
 SEGMENTS = {"~": "additionalProperties", "~{": "patternProperties", "~[": "prefixItems"}
+
+# An array index in a JSON Pointer: decimal, without leading zeros.
+INDEX = re.compile(r"0|[1-9][0-9]*")
 
 # Stands for "this keyword is not set", which is different from it being set
 # to null. `None` cannot be used because `{"const": null}` is a real schema.
@@ -105,37 +184,152 @@ def resolve(root: object, ref: str) -> object:
         raise SchemaError(f"unresolvable $ref: {ref}")
 
     node = root
-    for raw in ref[2:].split("/"):
-        # A reference is a JSON Pointer, which escapes names the same way paths do.
+    # The fragment is percent-encoded as part of a URI. Decoding comes before
+    # splitting, and `~` escapes are undone after, as RFC 6901 section 6 says.
+    for raw in unquote(ref[2:]).split("/"):
         token = unescape(raw)
-        if not isinstance(node, dict) or token not in node:
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and INDEX.fullmatch(token) and int(token) < len(node):
+            node = node[int(token)]
+        else:
             raise SchemaError(f"unresolvable $ref: {ref}")
-        node = node[token]
     return node
 
 
-def expand(node: object, root: object, active: frozenset[str]) -> object:
+def references(node: object) -> list[str]:
+    """Return every `$ref` string inside a schema, without following any of them.
+
+    Values of the data keywords are skipped, and every value under a name map
+    is a schema whatever its name, as in `expand`.
+    """
+    if isinstance(node, list):
+        return [ref for item in node for ref in references(item)]
+    if not isinstance(node, dict):
+        return []
+    found = [node["$ref"]] if isinstance(node.get("$ref"), str) else []
+    for key, value in node.items():
+        if key in DATA:
+            continue
+        if key in NAME_MAPS and isinstance(value, dict):
+            found += [ref for child in value.values() for ref in references(child)]
+        else:
+            found += references(value)
+    return found
+
+
+def graph(root: dict) -> dict[str, list[str]]:
+    """Return, for each local `$ref` in the schema, the references its target holds.
+
+    `#` is left out: a reference to the whole document is always left in
+    place by `inline_refs`, so it is never part of a cycle that needs one.
+    A reference that does not resolve has no edges here; `expand` raises on it.
+    """
+    pending = [ref for ref in references(root) if ref != "#"]
+    edges: dict[str, list[str]] = {}
+    while pending:
+        ref = pending.pop()
+        if ref in edges:
+            continue
+        try:
+            target = resolve(root, ref)
+        except SchemaError:
+            edges[ref] = []
+            continue
+        edges[ref] = sorted({inner for inner in references(target) if inner != "#"})
+        pending += edges[ref]
+    return edges
+
+
+def components(edges: dict[str, list[str]]) -> dict[str, frozenset[str]]:
+    """Return the strongly connected component of each node, by Tarjan's algorithm.
+
+    A list of nodes still to finish stands in for recursion, so a long chain
+    of references cannot hit Python's recursion limit.
+    """
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    found: dict[str, frozenset[str]] = {}
+
+    def enter(node: str) -> None:
+        index[node] = low[node] = len(index)
+        stack.append(node)
+        on_stack.add(node)
+
+    for start in sorted(edges):
+        if start in index:
+            continue
+        enter(start)
+        work = [(start, iter(edges[start]))]
+        while work:
+            node, outgoing = work[-1]
+            for target in outgoing:
+                if target not in index:
+                    enter(target)
+                    work.append((target, iter(edges[target])))
+                    break
+                if target in on_stack:
+                    low[node] = min(low[node], index[target])
+            else:
+                work.pop()
+                if work:
+                    above = work[-1][0]
+                    low[above] = min(low[above], low[node])
+                if low[node] == index[node]:
+                    members = []
+                    while not members or members[-1] != node:
+                        members.append(stack.pop())
+                        on_stack.discard(members[-1])
+                    for member in members:
+                        found[member] = frozenset(members)
+    return found
+
+
+def tangles(root: dict) -> dict[str, frozenset[str]]:
+    """Return each mutually recursive reference with the references in its cycle.
+
+    These are the references whose component has two or more members.
+    Inlining them would unroll every order in which the cycle can be walked,
+    which grows exponentially, so they stay as `$ref`. A reference that only
+    refers to itself is not here: `expand` stops it at the second level.
+    """
+    return {ref: group for ref, group in components(graph(root)).items() if len(group) > 1}
+
+
+def expand(
+    node: object, root: object, active: frozenset[str], kept: frozenset[str] = frozenset()
+) -> object:
     """Return a copy of `node` with every local `$ref` replaced by its target.
 
     `active` holds the references currently being expanded. Meeting one of them
     again means the schema is recursive; that reference is left as it is, which
-    is what stops the expansion from running forever.
+    is what stops the expansion from running forever. A reference in `kept`
+    is always left as it is, with its sibling keywords beside it.
     """
     if isinstance(node, list):
-        return [expand(item, root, active) for item in node]
+        return [expand(item, root, active, kept) for item in node]
     if not isinstance(node, dict):
         return node
 
-    # Expand everything nested in this node first, leaving data values alone.
-    walked = {
-        key: value if key in DATA else expand(value, root, active) for key, value in node.items()
-    }
+    def walk(key: str, value: object) -> object:
+        # Data values are left alone. The keys of a name map are names, not
+        # keywords, so each value under one is a schema whatever its name.
+        if key in DATA:
+            return value
+        if key in NAME_MAPS and isinstance(value, dict):
+            return {name: expand(child, root, active, kept) for name, child in value.items()}
+        return expand(value, root, active, kept)
+
+    # Expand everything nested in this node first.
+    walked = {key: walk(key, value) for key, value in node.items()}
 
     ref = node.get("$ref")
-    if not isinstance(ref, str) or ref in active:
+    if not isinstance(ref, str) or ref in active or ref in kept:
         return walked
 
-    target = expand(resolve(root, ref), root, active | {ref})
+    target = expand(resolve(root, ref), root, active | {ref}, kept)
     siblings = {key: value for key, value in walked.items() if key != "$ref"}
 
     if not siblings:
@@ -158,14 +352,60 @@ def expand(node: object, root: object, active: frozenset[str]) -> object:
 def inline_refs(schema: dict) -> dict:
     """Return the schema with local references expanded and definitions removed.
 
+    A reference to a mutually recursive definition is left in place.
+
     The definitions are dropped because their content now sits wherever it is
     used. A definition nothing refers to therefore disappears here, which is
     why a change to one alters the fingerprint but lists no change.
     """
     # Starting with "#" as active makes a reference to the whole document
     # count as recursive from the outset.
-    expanded = expand(schema, schema, frozenset({"#"}))
+    expanded = expand(schema, schema, frozenset({"#"}), frozenset(tangles(schema)))
     return {key: value for key, value in expanded.items() if key not in ("definitions", "$defs")}
+
+
+def reachable(schema: dict) -> set[str]:
+    """Return the mutually recursive references the schema uses outside its definitions."""
+    edges = graph(schema)
+    outside = {key: value for key, value in schema.items() if key not in ("definitions", "$defs")}
+    pending = [ref for ref in references(outside) if ref in edges]
+    seen: set[str] = set()
+    while pending:
+        ref = pending.pop()
+        if ref not in seen:
+            seen.add(ref)
+            pending += edges[ref]
+    return seen & tangles(schema).keys()
+
+
+def table(schema: dict, refs: set[str]) -> dict:
+    """Flatten the schema, then each reference in `refs` under its own path.
+
+    A mutually recursive definition stays a `$ref` wherever it is used, so
+    its content is compared once, at paths that start with the reference
+    such as `#/definitions/b/name`. Such a path can't clash with one of the
+    document, which starts with `/`. A reference this version can't resolve
+    has no rows, so its definition shows as removed or added.
+    """
+    kept = frozenset(tangles(schema))
+    out = flatten(inline_refs(schema))
+    for ref in sorted(refs):
+        try:
+            target = resolve(schema, ref)
+        except SchemaError:
+            continue
+        flatten(expand(target, schema, frozenset({"#", ref}), kept), ref, False, out)
+    return out
+
+
+def tables(old: dict, new: dict) -> tuple[dict, dict]:
+    """Return the tables `compare` takes for two schemas.
+
+    Each version gets the mutually recursive definitions either one uses, so
+    one used in a single version is compared rather than missing.
+    """
+    refs = reachable(old) | reachable(new)
+    return table(old, refs), table(new, refs)
 
 
 def escape(name: str) -> str:
@@ -195,6 +435,9 @@ def last(path: str) -> str:
 def branch_labels(branches: list) -> list[str]:
     """Name each branch of a combinator: its `const`, else its `title`, else its index.
 
+    A single-value `enum` counts as a `const`, so rewriting one as the other
+    keeps the label.
+
     A name that stays with the branch means a third party inserting or
     reordering branches does not make every branch after it look changed.
     Names that clash cannot tell branches apart, so then all fall back to the
@@ -202,11 +445,13 @@ def branch_labels(branches: list) -> list[str]:
     """
     labels = []
     for index, branch in enumerate(branches):
-        if isinstance(branch, dict) and "const" in branch:
-            value = branch["const"]
+        node = branch if isinstance(branch, dict) else {}
+        enum = node.get("enum")
+        if "const" in node or (isinstance(enum, list) and len(enum) == 1):
+            value = node["const"] if "const" in node else enum[0]
             labels.append(value if isinstance(value, str) else canonical(value))
-        elif isinstance(branch, dict) and isinstance(branch.get("title"), str):
-            labels.append(branch["title"])
+        elif isinstance(node.get("title"), str):
+            labels.append(node["title"])
         else:
             labels.append(str(index))
     if len(set(labels)) < len(labels):
@@ -301,6 +546,13 @@ def loosened(key: str, old: object, new: object) -> bool:
     if key == "required":
         return not new
 
+    if key == "required names":
+        # Fewer undeclared names to demand is a loosening, any new one is not.
+        if not (isinstance(old, list) and isinstance(new, list)):
+            return False
+        old_names = [canonical(name) for name in old]
+        return all(canonical(name) in old_names for name in new)
+
     if key in ("type", "enum"):
         # Both keywords name a set of allowed things. It is a loosening when
         # every old member is still there. Members are compared in canonical
@@ -332,18 +584,23 @@ def classify(key: str, old: object, new: object) -> tuple[str, str]:
     else:
         verb = "changed"
 
-    if key in ANNOTATIONS:
+    if key not in VALIDATION:
         return "annotation", f"{key} {verb}"
 
-    # Outside the relaxable set nothing is known about direction, so any
-    # difference needs a person to look at it. A newly added constraint is
-    # breaking for every keyword, relaxable or not.
-    if key not in RELAXABLE or old is MISSING:
-        return "breaking", f"{key} {verb}"
+    # A newly added constraint is breaking for every keyword.
+    if old is MISSING:
+        return "breaking", f"{key} added"
 
-    # Taking a constraint away cannot reject anything that was accepted.
+    # Constraints are conjunctive, so taking one away cannot reject anything
+    # that was accepted, except where its absence widens another keyword.
     if new is MISSING:
-        return "compatible", f"{key} removed"
+        severity = "breaking" if key in NARROWING_REMOVALS else "compatible"
+        return severity, f"{key} removed"
+
+    # Outside the relaxable set nothing is known about direction, so any
+    # changed value needs a person to look at it.
+    if key not in RELAXABLE:
+        return "breaking", f"{key} changed"
 
     if loosened(key, old, new):
         # A longer `enum` is harmless to existing data, but it is a new choice
@@ -429,7 +686,7 @@ def branch_change(path: str, keyword: str, own: dict, other: dict, added: bool) 
 
 def diff(old: dict, new: dict) -> list[Change]:
     """List every difference between two schemas, sorted by path then keyword."""
-    return compare(flatten(inline_refs(old)), flatten(inline_refs(new)))
+    return compare(*tables(old, new))
 
 
 def compare(before: dict, after: dict) -> list[Change]:

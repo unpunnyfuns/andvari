@@ -12,8 +12,13 @@ resolution-markers = [
 
 [[package]]
 name = "andvari"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "." }
+
+[package.optional-dependencies]
+validate = [
+    { name = "jsonschema" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -24,6 +29,8 @@ dev = [
 ]
 
 [package.metadata]
+requires-dist = [{ name = "jsonschema", marker = "extra == 'validate'", specifier = ">=4.26.0" }]
+provides-extras = ["validate"]
 
 [package.metadata.requires-dev]
 dev = [
